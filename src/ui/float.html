@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'"><title>FDE Desk · 资料速取</title><link rel="stylesheet" href="styles.css"><link rel="stylesheet" href="float.css"></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'"><title>FDE Desk · 资料速取</title><link rel="stylesheet" href="styles.css"><link rel="stylesheet" href="float.css"><link rel="stylesheet" href="meetings.css"></head>
 <body class="float-body">
 <section class="float-shell">
   <header class="float-header"><div class="float-brand"><span class="float-logo">f<span>·</span></span><strong>资料速取</strong></div><div class="float-tools"><button id="pin" class="icon-btn" aria-label="切换置顶" title="切换置顶" aria-pressed="true"></button><button id="collapse" class="icon-btn" aria-label="收回悬浮球" title="收回悬浮球"></button></div></header>
@@ -8,6 +8,7 @@
     <div class="float-tabs" role="tablist" aria-label="悬浮窗内容">
       <button id="float-tab-files" role="tab" aria-selected="true" aria-controls="float-files-panel" tabindex="0">资料</button>
       <button id="float-tab-memo" role="tab" aria-selected="false" aria-controls="float-memo-panel" tabindex="-1">备忘录</button>
+      <button id="float-tab-meetings" role="tab" aria-selected="false" aria-controls="float-meetings-panel" tabindex="-1" hidden>会议</button>
     </div>
     <section id="float-files-panel" class="float-view float-files-panel" role="tabpanel" aria-labelledby="float-tab-files">
       <div class="search-box float-search"><span id="search-icon"></span><input id="float-search" type="search" aria-label="检索资料" placeholder="关键词可用空格分开…"></div>
@@ -25,6 +26,7 @@
       <p id="memo-help" class="memo-help">本项目独立保存 · 可粘贴或拖入图片</p>
       <div id="memo-images" class="memo-images" aria-label="备忘录图片"><div class="memo-image-empty">截图和图片会保存在这里</div></div>
     </section>
+    <section id="float-meetings-panel" class="float-view float-meetings-panel" role="tabpanel" aria-labelledby="float-tab-meetings" hidden></section>
   </div>
   <footer class="float-footer"><button id="float-material" class="btn small">补充资料</button><button id="float-workbench" class="btn primary small">打开工作台</button></footer>
 </section><span class="float-resize-grip" aria-hidden="true"></span><div id="toast" class="toast" role="status"></div><script type="module" src="float.js"></script>

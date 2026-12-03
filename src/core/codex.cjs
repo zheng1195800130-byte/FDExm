@@ -50,6 +50,10 @@ function codexHomePath(home) {
   return path.resolve(home || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
 }
 
+function fileStamp(stat) {
+  return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
 async function sessionFiles(home) {
   const codexHome = codexHomePath(home);
   try {
@@ -204,7 +208,7 @@ function getMessage(entry) {
 }
 
 async function metadata(file) {
-  const key = `${file.stat.size}:${file.stat.mtimeMs}`;
+  const key = fileStamp(file.stat);
   const cached = metadataCache.get(file.path);
   if (cached?.key === key) return cached.thread;
   let meta = null;
@@ -234,9 +238,13 @@ async function metadata(file) {
     if (meta && title) return false;
   }, 4 * 1024 * 1024);
   if (rejected || !meta || !(meta.id || meta.session_id) || typeof meta.cwd !== 'string') return null;
+  // Active Windows rollouts can receive new turns while keeping their old
+  // last-write time. NTFS still records the change in ctime. For archived
+  // files, a move can change ctime without any new conversation activity.
+  const activityMs = file.archived ? file.stat.mtimeMs : Math.max(file.stat.mtimeMs, file.stat.ctimeMs);
   const thread = {
     id: String(meta.id || meta.session_id), title: title || '未命名 Codex 会话', cwd: meta.cwd,
-    path: file.path, updatedAt: file.stat.mtime.toISOString(), archived: !!file.archived,
+    path: file.path, updatedAt: new Date(activityMs).toISOString(), archived: !!file.archived,
   };
   if (metadataCache.size >= MAX_FILES) metadataCache.delete(metadataCache.keys().next().value);
   metadataCache.set(file.path, { key, thread });
@@ -313,7 +321,7 @@ async function readThread({ threadId, cwd, home, history = false, date, from = d
   const thread = known?.thread || (await listThreads({ cwd, home })).find(item => item.id === threadId);
   if (!thread) throw new Error('没有找到匹配项目的 Codex 会话，或该会话已不可读取。');
   const currentStat = known?.stat || await fs.stat(thread.path);
-  const stamp = `${thread.id}:${currentStat.size}:${currentStat.mtimeMs}`;
+  const stamp = `${thread.id}:${fileStamp(currentStat)}`;
   const cacheKey = `${thread.path}\0${mode}:${from || ''}:${to || ''}`;
   const previous = readCache.get(cacheKey);
   if (previous?.stamp === stamp) {
@@ -424,9 +432,8 @@ async function readProjectRange({ threadId, cwd, home, from, to }) {
   if (typeof threadId !== 'string' || !threadId || threadId.length > 200 || !normalizeCwd(cwd)) throw new Error('请先关联项目会话并指定工作日期。');
   const candidates = await listThreads({ cwd, home });
   if (!candidates.length) throw new Error('没有找到匹配项目的 Codex 会话（含已归档会话），请核对开发目录。已有收录仍保留。');
-  // An unchanged rollout older than the requested day cannot contain new
-  // work from that day. Keep the bound entry even when it is old, and avoid
-  // scanning unrelated earlier months or attributing their omissions to today.
+  // Use file activity to select candidates, then use the timestamps within
+  // each rollout to determine which days actually contain work.
   const ordered = candidates.filter(thread => thread.id === threadId || localDate(thread.updatedAt) >= from)
     .sort((a, b) => Number(b.id === threadId) - Number(a.id === threadId) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
   const selected = ordered.slice(0, 60), threads = [], turns = [], warnings = [], seen = new Set();

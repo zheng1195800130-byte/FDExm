@@ -19,11 +19,26 @@ function relativeMaterialPath(project, file) {
   }
   return path.basename(file.path || file.name || 'unknown');
 }
-function displayProject(project, settings) {
+function materialVisibility(project, settings) {
   const matcher=ignore({ignorecase:true}).add(displaySettings(settings).ignoreRules);
-  const apply=item=>{const relativePath=relativeMaterialPath(project,item);return {...annotated(project,item),relativePath,displayIgnored:(item.type!=='folder'&&isOfficeTemporaryFile(item.path||item.name||''))||matcher.ignores(relativePath+(item.type==='folder'?'/':''))};};
+  return item=>{
+    const relativePath=relativeMaterialPath(project,item);
+    const displayIgnored=(item.type!=='folder'&&isOfficeTemporaryFile(item.path||item.name||''))||matcher.ignores(relativePath+(item.type==='folder'?'/':''));
+    return {relativePath,displayIgnored};
+  };
+}
+function displayMaterials(project, settings) {
+  const visibility=materialVisibility(project,settings);
+  const apply=item=>({...annotated(project,item),...visibility(item)});
   const catalog=targets(project),folders=catalog.filter(item=>item.type==='folder').map(item=>({...apply(item),relativePath:item.root?'':relativeMaterialPath(project,item)}));
   const byFileId=new Map(catalog.filter(item=>item.type==='file').map(item=>[item.fileId,item]));
-  return {...workProject(project),files:(project.files||[]).map(file=>apply({...file,targetId:byFileId.get(file.id)?.id,type:'file'})),folders:folders.map(folder=>({...folder,targetId:folder.id}))};
+  return {files:(project.files||[]).map(file=>apply({...file,targetId:byFileId.get(file.id)?.id,type:'file'})),folders:folders.map(folder=>({...folder,targetId:folder.id}))};
 }
-module.exports={DEFAULT_IGNORE_RULES,displaySettings,relativeMaterialPath,displayProject};
+function countVisibleMaterials(project, settings) {
+  const visibility=materialVisibility(project,settings);
+  return (project.files||[]).filter(file=>!file.hidden&&!file.missing&&!visibility(file).displayIgnored).length;
+}
+function displayProject(project, settings) {
+  return {...workProject(project),...displayMaterials(project,settings)};
+}
+module.exports={DEFAULT_IGNORE_RULES,displaySettings,relativeMaterialPath,displayProject,displayMaterials,countVisibleMaterials};

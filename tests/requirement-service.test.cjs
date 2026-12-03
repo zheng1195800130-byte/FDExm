@@ -58,6 +58,7 @@ const warnings = store => store.value.requirementAnalysis.warnings.join('\n');
 test('只聚合原始与补充正文，排除成果、代码、备忘录、越界和缺失文件', async t => {
   const { store, service, calls } = fixture(t, { project: { files: [file('business'),
     file('supplement', '客户补充：导出结果需要合计金额。', { kind: '补充资料', path: path.join(managedDir, 'supplements/2026-10-09/supplement.md') }),
+    file('meeting', '私有会议转写', { kind: '补充资料', path: path.join(managedDir, 'supplements/2026-10-09/会议纪要/0930-例会-6f47c29e-b771-4f2c-9a60-d39c2134cf22/转写.md') }),
     file('readme', '开发技术记录', { kind: '开发成果', path: path.join(devDir, 'README.md') }),
     file('memo', '私人备忘录内容', { path: path.join(managedDir, '备忘录/memo.md') }),
     file('code', 'const unrelated = true;', { name: 'code.js', path: path.join(sourceDir, 'code.js') }),
@@ -66,7 +67,7 @@ test('只聚合原始与补充正文，排除成果、代码、备忘录、越�
   await run(service);
   assert.equal(calls.length, 1); assert.equal(calls[0].sources.length, 2);
   assert.deepEqual(calls[0].sources.map(source => source.type).sort(), ['original', 'supplement']);
-  assert.doesNotMatch(JSON.stringify(calls), /私人备忘录|开发技术记录|unrelated|已丢失资料|其他项目/);
+  assert.doesNotMatch(JSON.stringify(calls), /私人备忘录|私有会议转写|开发技术记录|unrelated|已丢失资料|其他项目/);
   assert.equal(store.applies[0].sourceCount, 2);
 });
 

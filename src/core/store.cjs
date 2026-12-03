@@ -12,7 +12,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 const realpath = promisify(fs.realpath);
-const { scanDirectory, inspectFile, canonical, isWithin, shouldIndexFile, isOfficeTemporaryFile, IMAGE_EXTS } = require('./files.cjs');
+const { scanDirectory, inspectFile, canonical, isWithin, shouldIndexFile, isOfficeTemporaryFile, isMeetingArchiveFile, IMAGE_EXTS } = require('./files.cjs');
 
 const REQUIREMENT_STATUS = new Set(['待确认', '已明确', '已变更', '已完成']);
 const RECORD_STATUS = new Set(['进行中', '已完成', '待验证', '未解决']);
@@ -25,6 +25,10 @@ const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 const now = () => new Date().toISOString();
 const id = () => crypto.randomUUID();
 const clone = value => JSON.parse(JSON.stringify(value));
+function fileStamp(file) {
+  const { dev, ino, size, mtimeNs, ctimeNs } = fs.statSync(file, { bigint: true });
+  return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+}
 function today() {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(item => [item.type, item.value]));
   return `${parts.year}-${parts.month}-${parts.day}`;
@@ -244,9 +248,12 @@ class Store {
   }
 
   _readState(filePath, track = false) {
+    const stamp = track ? fileStamp(filePath) : undefined;
     const text = fs.readFileSync(filePath, 'utf8');
     if (track) this.diskHash = this._hash(text);
-    return this._parseState(text);
+    const state = this._parseState(text);
+    if (track) this.diskStamp = stamp;
+    return state;
   }
 
   _parseState(text) {
@@ -294,12 +301,21 @@ class Store {
     catch (error) { if (error.code === 'ENOENT') return null; throw error; }
   }
 
-  refreshFromDisk() {
+  refreshFromDisk({ reconcileHistory = true } = {}) {
     try {
-      const text = fs.readFileSync(this.statePath, 'utf8'), hash = this._hash(text);
-      const changed=hash!==this.diskHash;
-      if(changed){this.state=this._parseState(text);this.diskHash=hash;}
-      let recovered=false;for(const project of this.state.projects)recovered=dailyHistory.reconcile(this,project)||recovered;
+      const stamp = fileStamp(this.statePath);
+      let changed = false;
+      if (stamp !== this.diskStamp) {
+        const text = fs.readFileSync(this.statePath, 'utf8'), hash = this._hash(text);
+        changed = hash !== this.diskHash;
+        if (changed) {
+          this.state = this._parseState(text);
+          this.diskHash = hash;
+        }
+        this.diskStamp = stamp;
+      }
+      let recovered=false;
+      if(reconcileHistory)for(const project of this.state.projects)recovered=dailyHistory.reconcile(this,project)||recovered;
       if(recovered)this._persist();
       if(!changed&&!recovered)return false;
       this.recoveryWarning = '';
@@ -339,7 +355,9 @@ class Store {
     const text = JSON.stringify(this.state, null, 2);
     try{
       this._atomicWrite(this.statePath, text);
+      const stamp = fileStamp(this.statePath);
       if(fs.readFileSync(this.statePath,'utf8')!==text)throw new Error('主档案保存后回读不一致');
+      this.diskStamp = stamp;
     }catch(error){
       // Failed disk writes must not leave the renderer with an unsaved success.
       try{this.state=this._readState(this.statePath,true);}catch{}
@@ -420,11 +438,27 @@ class Store {
     return {savedVerified:true,revisionId:saved.id,versionCount:project.dailyHistory[date].length};
   }
 
-  getState() {
-    return { ...clone(this.state), ...(this.recoveryWarning ? { recoveryWarning: this.recoveryWarning } : {}) };
+  getState(select = state => state) {
+    return { ...clone(select(this.state)), ...(this.recoveryWarning ? { recoveryWarning: this.recoveryWarning } : {}) };
   }
 
-  setSettings(patch = {}) {
+  getProject(projectId, select = project => project) {
+    const project = this.state.projects.find(item => item.id === projectId);
+    return project ? clone(select(project)) : undefined;
+  }
+
+  listProjects() {
+    return this.state.projects.map(({ id, name, stage, archivedAt }) => ({ id, name, stage, archivedAt }));
+  }
+
+  getProjectStatus(projectId) {
+    const { id, name, archivedAt } = this._project(projectId);
+    return { id, name, archivedAt };
+  }
+
+  getSettings() { return clone(this.state.settings); }
+
+  setSettings(patch = {}, { returnState = true } = {}) {
     const updates = {};
     if (own(patch, 'summaryPreset')) updates.summaryPreset = normalizePreset(patch.summaryPreset);
     if (own(patch, 'materialDisplay')) updates.materialDisplay = displaySettings(patch.materialDisplay);
@@ -449,7 +483,7 @@ class Store {
     }
     for (const [key, value] of Object.entries(updates)) this.state.settings[key] = value;
     this._persist();
-    return this.getState();
+    return returnState ? this.getState() : this.getSettings();
   }
 
   saveSummarizerSettings(config) {
@@ -647,6 +681,41 @@ class Store {
 
   addFiles(projectId, paths, kind = '补充资料') { return this._withProjectLock(projectId, () => this._addFiles(projectId, paths, kind)); }
 
+  indexMeetingFiles(projectId, paths) {
+    return this._withProjectLock(projectId, async () => {
+      const project = this._project(projectId);
+      if (project.archivedAt) throw new Error('请先恢复项目，再归档会议资料');
+      const root = path.join(this._projectDir(projectId), 'supplements');
+      if (!Array.isArray(paths) || !paths.length || paths.length > 4 || paths.some(file =>
+        !isMeetingArchiveFile(file) || !isWithin(file, root))) throw new Error('会议资料路径超出当前项目范围');
+      const existing = new Map(project.files.map(file => [canonical(file.path), file]));
+      const indexed = [];
+      for (const file of paths) {
+        if (!same(await realpath(file), file)) throw new Error('不能索引会议资料的链接路径');
+        const previous = existing.get(canonical(file));
+        indexed.push(await inspectFile(file, '补充资料', previous));
+      }
+      if (this._project(projectId) !== project || project.archivedAt) throw new Error('项目档案已更新，请重试归档');
+      const files = new Map(project.files.map(file => [canonical(file.path), file]));
+      let changed = false;
+      for (const file of indexed) {
+        const key = canonical(file.path), previous = files.get(key);
+        if (previous?.descriptionSource === 'user') {
+          file.description = previous.description;
+          file.descriptionSource = 'user';
+        }
+        if (JSON.stringify(previous) === JSON.stringify(file)) continue;
+        files.set(key, file);
+        changed = true;
+      }
+      if (changed) {
+        project.files = [...files.values()];
+        this._persist();
+      }
+      return changed;
+    });
+  }
+
   async _addFiles(projectId, paths, kind = '补充资料') {
     const project = this._project(projectId);
     if (!Array.isArray(paths) || paths.length === 0 || paths.length > 100) throw new Error('请选择 1 至 100 个文件');
@@ -711,7 +780,7 @@ class Store {
     let real;
     try { real = await realpath(file.path); } catch { throw new Error('文件不存在，请重新扫描资料'); }
     if (!same(real, file.path)) throw new Error('文件已变为链接路径，无法预览');
-    const inspected = await inspectFile(file.path, file.kind, file, { force: true });
+    const inspected = await inspectFile(file.path, file.kind, file, { force: true, preview: true });
     return { file: inspected, text: inspected.textPreview, type: inspected.type,
       ...(IMAGE_EXTS.has(inspected.ext) ? { imagePath: inspected.path } : {}),
       ...(inspected.parseError ? { error: inspected.parseError } : {}),
@@ -1104,8 +1173,13 @@ class Store {
   }
 
   generateReport(projectId, date) {
-    const project = businessFocus.project(this._project(projectId));
     date = dateValue(date);
+    const { name, records, dailyDesk, codex } = this._project(projectId);
+    const day = dailyDesk?.days?.[date];
+    const project = businessFocus.project({ name, records: records.filter(record => record.date === date),
+      ...(day ? { dailyDesk: { days: { [date]: day } } } : {}),
+      codex: { threadId: codex?.threadId, summaryDismissals: codex?.summaryDismissals,
+        dailySummaries: (codex?.dailySummaries || []).filter(summary => summary.date === date) } });
     const organized = project.dailyDesk?.days?.[date];
     if (organized?.digest?.workEvidenceVersion===2 && organized.digest.reportText && !(project.codex?.summaryDismissals||[]).some(d=>d.date===date&&d.threadId===project.codex?.threadId) && !project.records.some(r => r.date === date && (r.manual || r.confirmed || r.recoveredFrom))) {
       return { text: organized.digest.reportText, date, recordIds: project.records.filter(r => r.date === date).map(r => r.id), method: organized.digest.method || 'model', needsReview: true };
@@ -1113,12 +1187,12 @@ class Store {
     const confirmed = project.records.filter(record => record.date === date && record.confirmed === true);
     const drafts = project.records.filter(record => record.date === date && !record.confirmed && (record.managedBy === 'codex-auto' || record.summaryOrigin)
       && !confirmed.some(done => sameIssue(record, done) || normalizedTitle(done.title) === normalizedTitle(record.title)));
-    const records = [...confirmed, ...drafts].filter(record=>record.confirmed||record.manual||!materialOnly(record));
+    const reportRecords = [...confirmed, ...drafts].filter(record=>record.confirmed||record.manual||!materialOnly(record));
     const dailySummary = codexDefaults(project.codex).dailySummaries.find(summary => summary.date === date);
     const canonical = new Map();
     for (const item of dailySummary?.items || []) for (const key of itemKeys(item)) canonical.set(key, item.issueKey);
     const groups = new Map();
-    for (const record of records) {
+    for (const record of reportRecords) {
       const linkedKey = itemKeys(record).map(key => canonical.get(key)).find(Boolean) || record.issueKey || record.title.trim().toLowerCase();
       const key = `${record.cycleId}:${linkedKey}`;
       if (!groups.has(key)) groups.set(key, []);
@@ -1135,7 +1209,7 @@ class Store {
       reportItems.push({ ...latest, cause, action, result });
       parts.push(reportLine(reportItems.at(-1)));
     }
-    return { text: organized ? workReport(project.name,reportItems) : `# ${project.name} · ${date} 日报\n\n${parts.length ? parts.join('\n\n') : '当天暂无已确认的工作记录。'}\n`, date, recordIds: records.map(record => record.id), method: drafts.length ? dailySummary?.method || 'local' : 'manual', includedDrafts: drafts.length, needsReview: drafts.length > 0 };
+    return { text: organized ? workReport(project.name,reportItems) : `# ${project.name} · ${date} 日报\n\n${parts.length ? parts.join('\n\n') : '当天暂无已确认的工作记录。'}\n`, date, recordIds: reportRecords.map(record => record.id), method: drafts.length ? dailySummary?.method || 'local' : 'manual', includedDrafts: drafts.length, needsReview: drafts.length > 0 };
   }
 
   combinedReport(date, drafts = []) {

@@ -19,12 +19,12 @@ unzip.extractElectronZip = async (archive, target) => {
   const locations = await packager({
     dir: path.resolve(__dirname, '..'), name: 'FDE Desk', platform: 'win32', arch: 'x64',
     // Build outside the app directory; overwriting a build must never delete user data.
-    out: path.resolve(__dirname, '../../.fde-build/output'), overwrite: true, asar: true,
+    out: path.resolve(__dirname, '../../.fde-build/output'), overwrite: true, asar: {unpackDir:'**/sherpa-onnx-win-x64'},
     tmpdir: path.resolve(__dirname, '../../.fde-build'),
     electronVersion: require('electron/package.json').version,
     electronZipDir: path.resolve(__dirname, '../.electron-cache/official'),
     icon: path.resolve(__dirname, '../assets/icon.ico'),
-    ignore: [/^\/data($|\/)/, /^\/backups($|\/)/, /^\/\.publish-audit\.local\.json$/, /^\/\.env(?:\.|$)/, /^\/test-output($|\/)/, /^\/release($|\/)/, /^\/\.(?:git|githooks|fde-build|npm-cache|electron-cache|pack-tmp|test-tmp|tmp)($|\/)/, /^\/tests($|\/)/, /^\/scripts($|\/)/],
+    ignore: [/^\/data($|\/)/, /^\/backups($|\/)/, /^\/\.publish-audit\.local\.json$/, /^\/\.env(?:\.|$)/, /^\/(?:test-output|output|release)($|\/)/, /^\/\.(?:git|githooks|fde-build|npm-cache|electron-cache|pack-tmp|test-tmp|tmp)($|\/)/, /^\/tests($|\/)/, /^\/scripts($|\/)/],
     prune: true, executableName: 'FDE Desk', appBundleId: 'local.fde.desk',
     win32metadata: { CompanyName: 'FDE Desk', FileDescription: '个人 FDE 工作台', ProductName: 'FDE Desk' }
   });
@@ -32,6 +32,8 @@ unzip.extractElectronZip = async (archive, target) => {
   for (const location of locations) {
     fs.copyFileSync(path.resolve(__dirname, '../README.md'), path.join(location, '使用说明.md'));
     fs.copyFileSync(path.resolve(__dirname, '../docs/开源复用说明.md'), path.join(location, '开源复用说明.md'));
+    const licenses = path.resolve(__dirname, '../docs/licenses');
+    if (fs.existsSync(licenses)) fs.cpSync(licenses, path.join(location,'licenses'), {recursive:true});
     const verification = path.resolve(__dirname, '../docs/验证结果.md');
     if (fs.existsSync(verification)) fs.copyFileSync(verification, path.join(location, '验证结果.md'));
   }

@@ -3,6 +3,7 @@
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { validateConfig, requiresApiKey } = require('./model-api.cjs');
+const { isMeetingArchiveFile } = require('./files.cjs');
 
 const VERSION = 4;
 const MAX_SOURCE_CHARS = 18000;
@@ -45,6 +46,7 @@ function partialWarnings(warnings) { return warnings.some(warning => /未读取|
 function fileEntries(project, managedFolder) {
   const managedDataDir = managedFolder ? path.dirname(path.dirname(managedFolder)) : '';
   return (project.files || []).filter(file => file && ['原始资料', '补充资料'].includes(file.kind) && !file.missing
+    && !(file.kind === '补充资料' && isMeetingArchiveFile(file.path))
     && !CODE_EXTENSIONS.has(path.extname(file.name || file.path || '').toLowerCase())
     && (file.kind === '原始资料' ? within(file.path, project.sourceDir) && !within(file.path, managedDataDir)
       && (!within(project.devDir, project.sourceDir) || !within(file.path, project.devDir))

@@ -9,6 +9,7 @@ const {presetPrompt} = require('./summary-preset.cjs');
 const {materialOnly,organizedReport}=require('./daily-report.cjs');
 const {conversationText,parts,confirmationPoints,fileEvidence}=require('./daily-evidence.cjs');
 const {documentConfirmations}=require('./document-confirmations.cjs');
+const {isOfficeTemporaryFile,isMeetingArchiveFile}=require('./files.cjs');
 const {latestDate,requirementsAt}=require('./daily-history.cjs');
 const focus=require('./business-focus.cjs');
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -17,7 +18,8 @@ const localDate = time => new Date(new Date(time).getTime() + 8 * 3600000).toISO
 const yesterday = date => new Date(Date.parse(`${date}T00:00:00Z`) - 86400000).toISOString().slice(0, 10);
 const RECENT_DAYS = 7;
 const validDate = date => typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(`${date}T00:00:00Z`)) && new Date(`${date}T00:00:00Z`).toISOString().slice(0,10) === date;
-const sourceFiles = p => (p.files || []).filter(f => !f.hidden && !f.missing && !require('./files.cjs').isOfficeTemporaryFile(f.path||f.name||'') && ['原始资料', '补充资料'].includes(f.kind));
+const sourceFiles = p => (p.files || []).filter(f => !f.hidden && !f.missing && !isOfficeTemporaryFile(f.path||f.name||'') &&
+  ['原始资料', '补充资料'].includes(f.kind) && !(f.kind==='补充资料' && isMeetingArchiveFile(f.path)));
 const sameCwd = (a,b) => !!a && !!b && require('./material-tags.cjs').canonical(a) === require('./material-tags.cjs').canonical(b);
 const turnContent = turn => JSON.stringify([turn.date,turn.timestamp,turn.userText,turn.assistantText,turn.attachments || [],!!turn.shortened]);
 // Previous summaries are context, never a requirement to fabricate fresh evidence.
@@ -50,15 +52,14 @@ function mergeLinked(rows,key,related,existing=[]){
   });
 }
 function carryover(project, date) {
-  project=focus.project(project);
   const previous = yesterday(date), result = [];
-  for (const item of project.records || []) if (item.date === previous && ['进行中','未解决','待验证'].includes(item.status)) {
-    const later = (project.records || []).find(next => next.date > item.date && next.issueKey && next.issueKey === item.issueKey && next.status === '已完成');
-    if (!later) result.push({ key: item.issueKey || item.id, type: '昨日工作', text: clean(`${item.title}：${item.result || item.action || '尚未完成'}`, 240), date: previous });
+  const closed = new Set(focus.records((project.records || []).filter(item => item.date > previous && item.issueKey && item.status === '已完成')).map(item => item.issueKey));
+  for (const item of focus.records((project.records || []).filter(row => row.date === previous && ['进行中','未解决','待验证'].includes(row.status)))) {
+    if (!closed.has(item.issueKey)) result.push({ key: item.issueKey || item.id, type: '昨日工作', text: clean(`${item.title}：${item.result || item.action || '尚未完成'}`, 240), date: previous });
   }
-  for (const item of project.requirementConfirmations || []) if (item.status !== '已解决') result.push({ key: item.confirmationKey || item.id, type: '待客户确认', text: clean(`${item.scenario}：${item.question}`,240), date: item.sourceLastAt ? localDate(item.sourceLastAt) : '' });
-  for (const item of project.requirements || []) if (item.status!=='已完成') for (const question of item.questions || []) if (!result.some(r=>r.text.includes(question))) result.push({key:item.requirementKey || item.id,type:'需求待确认',text:clean(`${item.title}：${question}`,240),date:item.sourceLastAt?localDate(item.sourceLastAt):''});
-  const blocker=focus.cleanText(project.blocker) || project.dailyDesk?.overview?.blocker;
+  for (const item of focus.confirmations(project.requirementConfirmations)) if (item.status !== '已解决') result.push({ key: item.confirmationKey || item.id, type: '待客户确认', text: clean(`${item.scenario}：${item.question}`,240), date: item.sourceLastAt ? localDate(item.sourceLastAt) : '' });
+  for (const item of focus.requirements(project.requirements)) if (item.status!=='已完成') for (const question of item.questions || []) if (!result.some(r=>r.text.includes(question))) result.push({key:item.requirementKey || item.id,type:'需求待确认',text:clean(`${item.title}：${question}`,240),date:item.sourceLastAt?localDate(item.sourceLastAt):''});
+  const blocker=focus.cleanText(project.blocker) || focus.overview(project.dailyDesk?.overview)?.blocker;
   if (blocker) result.unshift({ key: 'project-blocker', type: '项目卡点', text: clean(blocker,240), date: '' });
   return result.slice(0,30);
 }
@@ -67,7 +68,7 @@ class DailyDesk {
     Object.assign(this,{store,reader,getModel,getRules,commit,notify,now,request,prepare});
     this.captures = new Map(); this.runs = new Map(); this.stopped = false;
   }
-  project(id) { return this.store.getState().projects.find(p => p.id === id && !p.archivedAt); }
+  project(id) { const project = this.store.getProject(id); return project && !project.archivedAt ? project : undefined; }
   isCurrent(id, revision) { const p = this.project(id); return !!p && (p.archiveRevision || 0) === revision; }
   file(id,date) { if (!validDate(date)) throw new Error('日期无效'); return path.join(this.store.projectFolder(id),'每日收录',`${date}.json`); }
   raw(id,date) { try { return JSON.parse(fs.readFileSync(this.file(id,date),'utf8')); } catch (e) { if (e.code === 'ENOENT') return { date, turns: [] }; throw new Error('本地每日收录损坏，请保留档案后恢复'); } }
@@ -162,8 +163,14 @@ class DailyDesk {
     return {dates:captured,partial:!!range?.workTruncated};
   }
   rollover(id,date=localDate(this.now())) {
-    const p=this.project(id); if (!p) return;
-    for (const [day,value] of Object.entries(p.dailyDesk?.days || {})) if (day<date && (!value.closedAt || (value.organizedAt && value.archivedDigestAt!==value.organizedAt))) {
+    const p=this.store.getProject(id, project => {
+      const days = Object.entries(project.dailyDesk?.days || {}).filter(([day,value]) => day<date && (!value.closedAt || (value.organizedAt && value.archivedDigestAt!==value.organizedAt)));
+      const pending = new Set(days.map(([day]) => day));
+      return { archivedAt: project.archivedAt, days, reports: project.reports.filter(report => pending.has(report.date)),
+        records: project.records.filter(record => pending.has(record.date)).map(record => record.date) };
+    });
+    if (!p || p.archivedAt) return;
+    for (const [day,value] of p.days) {
       const file=path.join(this.store.projectFolder(id),'每日归档',`${day}.json`);
       // A restored digest alone is not a complete replacement for its archive.
       if(value.digest&&!value.organizedAt&&fs.existsSync(file))continue;
@@ -172,7 +179,7 @@ class DailyDesk {
       if (!report || report.autoArchived) {
         if(value.digest?.workEvidenceVersion===2&&value.digest.reportText?.trim())this.store.saveOrganizedReport(id,day);
         else {
-          const text=(value.digest || (p.records || []).some(r=>r.date===day)) && this.store.generateReport(id,day).text;
+          const text=(value.digest || p.records.includes(day)) && this.store.generateReport(id,day).text;
           if(text && (text!==report?.text || !fs.existsSync(path.join(this.store.projectFolder(id),'日报',`${day}.md`))))this.store.saveReport(id,day,text,{automatic:true});
         }
       }
@@ -181,7 +188,7 @@ class DailyDesk {
       this.store.saveDailyDesk(id,day,{closedAt:archive.closedAt,archivedAt:value.archivedAt || archive.closedAt,archivedDigestAt:value.organizedAt || ''});
     }
   }
-  async allCapture() { for (const p of this.store.getState().projects.filter(p=>!p.archivedAt)) await this.capture(p.id).catch(error=>this.notify({warning:`${p.name}：${error.message}`})); }
+  async allCapture() { for (const p of this.store.listProjects().filter(p=>!p.archivedAt)) await this.capture(p.id).catch(error=>this.notify({warning:`${p.name}：${error.message}`})); }
   run(id,date=localDate(this.now()),mode='append',{catchUp=false,recover=false}={}) {
     if (!validDate(date)) return Promise.reject(new Error('日期无效'));
     if(!['append','replace'].includes(mode))return Promise.reject(new Error('整理方式无效'));
@@ -286,7 +293,7 @@ class DailyDesk {
     await this.commit(()=>{if(!this.isCurrent(id,archiveRevision))throw new Error('项目已归档或状态已改变，已停止整理');this.store.saveDailyDesk(id,date,{status:'running',message:'正在整理当前日期的新增内容'});this.notify({dailyUpdated:id});});
     try {
       if(!this.isCurrent(id,archiveRevision))throw new Error('项目已归档或状态已改变，已停止整理');
-      const output=await this.request(config,apiKey,[{role:'system',content:clean(this.getRules(),12000)+'\n以下为本次 FDE 简洁输出的优先约束：\n'+fs.readFileSync(path.join(__dirname,'daily-desk-rules.md'),'utf8')+presetPrompt(this.store.getState().settings.summaryPreset)+'\n'+schema+'\n'+focus.RULES},{role:'user',content:JSON.stringify(input)}],undefined,{maxTokens:sources.some(s=>s.confirmationPoint)?9000:4500,sourceAliases:true});
+      const output=await this.request(config,apiKey,[{role:'system',content:clean(this.getRules(),12000)+'\n以下为本次 FDE 简洁输出的优先约束：\n'+fs.readFileSync(path.join(__dirname,'daily-desk-rules.md'),'utf8')+presetPrompt(this.store.getSettings().summaryPreset)+'\n'+schema+'\n'+focus.RULES},{role:'user',content:JSON.stringify(input)}],undefined,{maxTokens:sources.some(s=>s.confirmationPoint)?9000:4500,sourceAliases:true});
       if(this.stopped || !this.isCurrent(id,archiveRevision) || this.project(id)?.codex?.threadId!==threadId || this.project(id)?.sourceDir!==p.sourceDir || this.project(id)?.devDir!==p.devDir) throw new Error('项目关联或归档状态已改变，已忽略旧整理结果');
       const result=validate(output,sources,previousItems,{requirements:context.requirements,confirmations:context.requirementConfirmations,knownConfirmationSources:files.flatMap(file=>fileEvidence(file,raw.turns)),allowPartialConfirmations:true});
       for(const point of result.pendingConfirmationPoints){
@@ -313,7 +320,7 @@ class DailyDesk {
   }
   async runAll(date=localDate(this.now())) {
     const results=[];
-    for(const p of this.store.getState().projects.filter(p=>!p.archivedAt)) {if(!this.project(p.id))continue;try{results.push({id:p.id,name:p.name,...await this.run(p.id,date)});}catch(error){results.push({id:p.id,name:p.name,error:error.message});}}
+    for(const p of this.store.listProjects().filter(p=>!p.archivedAt)) {if(!this.project(p.id))continue;try{results.push({id:p.id,name:p.name,...await this.run(p.id,date)});}catch(error){results.push({id:p.id,name:p.name,error:error.message});}}
     return {date,results};
   }
   stop(){this.stopped=true;}

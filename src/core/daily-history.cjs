@@ -7,6 +7,16 @@ const dayOf=value=>value&&Number.isFinite(Date.parse(value))?new Date(Date.parse
 const latest=(project,date)=>project.dailyHistory?.[date]?.at(-1);
 const latestDate=project=>[...Object.keys(project.dailyHistory||{}),project.dailyDesk?.overviewDate||''].sort().at(-1);
 const asOf=(rows,date)=>(rows||[]).filter(row=>{const known=dayOf(row.sourceLastAt)||row.organizedDate||dayOf(row.createdAt);return !known||known<=date;});
+const directoryCaches=new WeakMap();
+function readDirectory(cache, dir) {
+  const { dev, ino, size, mtimeNs, ctimeNs } = fs.statSync(dir,{bigint:true});
+  const stamp=`${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+  const cached=cache.get(dir);
+  if(cached?.stamp===stamp)return cached.entries;
+  const entries=fs.readdirSync(dir);
+  cache.set(dir,{stamp,entries});
+  return entries;
+}
 function requirementsAt(project,date){
   const prior=latest(project,Object.keys(project.dailyHistory||{}).filter(day=>day<=date).sort().at(-1));
   return {requirements:prior?.requirements??asOf(project.requirements,date),requirementConfirmations:prior?.confirmations??asOf(project.requirementConfirmations,date)};
@@ -50,12 +60,15 @@ function restoreProgress(store,project){
 }
 function reconcile(store,project){
   const base=folder(store,project);if(!fs.existsSync(base))return false;
+  if(!directoryCaches.has(store))directoryCaches.set(store,new Map());
+  const cache=directoryCaches.get(store);
   let changed=false;project.dailyHistory||={};
-  for(const date of fs.readdirSync(base).filter(validDate)){
+  for(const date of readDirectory(cache,base).filter(validDate)){
     const revisions=new Map((project.dailyHistory[date]||[]).map(row=>[row.id,row]));let added=false;
-    for(const file of fs.readdirSync(path.join(base,date)).filter(file=>/^[a-zA-Z0-9-]+\.json$/.test(file))){
+    const dir=path.join(base,date);
+    for(const file of readDirectory(cache,dir).filter(file=>/^[a-zA-Z0-9-]+\.json$/.test(file))){
       if(revisions.has(file.slice(0,-5)))continue;
-      const data=JSON.parse(fs.readFileSync(path.join(base,date,file),'utf8'));
+      const data=JSON.parse(fs.readFileSync(path.join(dir,file),'utf8'));
       if(data.version!==1||data.projectId!==project.id||data.date!==date||file!==data.revision?.id+'.json'||!validRevision(data.revision))throw new Error('历史版本校验失败，请保留档案后恢复备份。');
       if(!revisions.has(data.revision.id)){revisions.set(data.revision.id,data.revision);added=true;}
     }

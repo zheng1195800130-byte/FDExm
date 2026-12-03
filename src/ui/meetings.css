@@ -1,0 +1,77 @@
+.float-tabs [hidden]{display:none}
+.float-meetings-panel{overflow:auto;padding:12px 0;gap:10px}
+.meeting-recorder-card{padding:14px;border:1px solid var(--line);border-radius:10px;background:#fff}
+.meeting-recorder-heading{display:flex;align-items:center;gap:10px}
+.meeting-recorder-heading h2{font-size:15px;margin:0 0 3px}
+.meeting-recorder-icon{display:grid;place-items:center;flex:none;width:34px;height:34px;border-radius:8px;background:#e9f2e6;color:var(--primary)}
+.meeting-recording-status{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:12px}
+.meeting-recording-status[data-status=recording]{color:var(--red)}
+.meeting-recording-status[data-status=recording]::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor}
+.meeting-timer{margin-left:auto;font-size:21px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.meeting-recorder-fields{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}
+.meeting-recorder-fields label{display:grid;gap:5px;min-width:0;font-size:12px;color:var(--muted)}
+.meeting-recorder-fields input,.meeting-recorder-fields select{min-height:36px;width:100%;font-size:12px;padding:6px 8px}
+.meeting-recorder-project{margin-top:13px;color:var(--muted);overflow-wrap:anywhere}
+.meeting-recorder-controls,.meeting-recorder-footer,.meeting-export,.meeting-processing{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.meeting-recorder-controls{margin-top:14px}
+.meeting-recorder-controls .btn{min-height:40px}
+.meeting-notes{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
+.meeting-notes[hidden],.meeting-note-editor[hidden],.meeting-notes-list[hidden],.meeting-saved[hidden]{display:none}
+.meeting-note-editor label{display:block;margin-bottom:7px;font-size:13px;font-weight:600}
+.meeting-note-editor textarea{display:block;resize:vertical;width:100%;min-height:96px;max-height:240px;padding:9px 11px;font-size:13px;line-height:1.7}
+.meeting-note-actions{display:flex;justify-content:flex-end;margin-top:8px}
+.meeting-note-actions .btn{min-height:40px}
+.meeting-notes-list{list-style:none;margin:12px 0 0;padding:0;max-height:220px;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.meeting-notes-list li{display:grid;grid-template-columns:68px minmax(0,1fr);gap:9px;padding:9px 0;border-top:1px solid var(--line);font-size:13px;line-height:1.7}
+.meeting-notes-list time{color:var(--primary);font-variant-numeric:tabular-nums}
+.meeting-notes-list p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.meeting-original-notes{margin-top:20px}
+.meeting-original-notes h3{font-size:15px}
+.meeting-original-notes .meeting-notes-list{max-height:none;overflow:visible}
+.meeting-recorder-footer{justify-content:flex-end}
+.meeting-recorder-footer .btn{min-height:40px}
+.meeting-saved{color:var(--primary);overflow-wrap:anywhere}
+.meeting-history-grid{display:grid;grid-template-columns:minmax(180px,1fr) minmax(0,2.65fr);gap:16px;align-items:start}
+.meeting-history-archive{overflow:hidden}
+.meeting-history-archive h2,.meeting-detail-header h2{font-size:16px;margin:0;overflow-wrap:anywhere}
+.meeting-history-archive h2{padding:17px 17px 10px}
+.meeting-history-list{display:grid;gap:4px;padding:3px 8px 9px;max-height:70vh;overflow:auto}
+.meeting-entry{display:grid;gap:5px;text-align:left;padding:10px;min-height:54px;width:100%;border:1px solid transparent;border-radius:8px;background:transparent;overflow-wrap:anywhere}
+.meeting-entry:hover,.meeting-entry[aria-pressed=true]{background:#edf5ee;border-color:#d8e7da}
+.meeting-entry strong{color:var(--ink)}
+.meeting-entry span,.meeting-entry small{font-size:12px;color:var(--muted)}
+.meeting-history-detail{min-height:315px;min-width:0}
+.meeting-detail-header,.meeting-processing{padding:14px 18px;border-bottom:1px solid var(--line)}
+.meeting-detail-header h2{font-size:19px}
+.meeting-detail-header p{margin:5px 0 11px;font-size:12px;color:var(--muted)}
+.meeting-error,.meeting-page-error:not(:empty){padding:9px 12px;border:1px solid #eccfc9;border-radius:8px;color:var(--red);background:var(--red-bg);font-size:12px;overflow-wrap:anywhere}
+.meeting-page-error:not(:empty){margin-bottom:12px}
+.meeting-history-detail .meeting-error{margin:10px 18px 0}
+.meeting-recorder-card .meeting-error{margin-top:10px}
+.meeting-document-switch{width:max-content;margin:13px 18px 0}
+.meeting-document{padding:16px 18px 21px;min-width:0;max-height:65dvh;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.meeting-document:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
+.meeting-empty{padding:22px 15px;text-align:center;color:var(--muted);font-size:13px}
+.meeting-history-detail>.meeting-empty{padding-top:65px}
+.meeting-empty svg{margin-bottom:8px;color:var(--primary)}
+.meeting-segment{display:grid;grid-template-columns:75px minmax(0,1fr);gap:8px;padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.meeting-segment time{color:var(--muted);font-variant-numeric:tabular-nums}
+.meeting-segment strong{color:var(--primary)}
+.meeting-segment p{margin:3px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.meeting-images{padding-left:19px;margin:12px 0 0;overflow-wrap:anywhere;color:var(--muted)}
+@media(min-width:801px){
+  .main-area:has(>.workspace>[data-meeting-history]){display:flex;flex-direction:column;height:100dvh}
+  .main-area:has(>.workspace>[data-meeting-history])>.topbar{flex:none}
+  .workspace:has(>[data-meeting-history]){display:flex;flex:1;flex-direction:column;width:100%;min-height:0;margin:0 auto;padding-bottom:24px}
+  .workspace:has(>[data-meeting-history])>:not([data-meeting-history]),.meeting-page-error{flex:none}
+  [data-meeting-history]{display:flex;flex:1;flex-direction:column;min-height:0}
+  .meeting-history-grid{flex:1;grid-template-rows:minmax(0,1fr);align-items:stretch;min-height:0}
+  .meeting-history-archive{align-self:start;display:flex;flex-direction:column;max-height:100%}
+  .meeting-history-archive h2{flex:none}
+  .meeting-history-list{min-height:0}
+  .meeting-history-detail{display:flex;flex-direction:column;min-height:0;overflow:auto}
+  .meeting-history-detail>:not(.meeting-document){flex:none}
+  .meeting-document{flex:1;min-height:96px;max-height:none}
+}
+@media(max-width:800px){.meeting-history-grid{grid-template-columns:1fr}.meeting-history-list{max-height:215px}}
+@media(max-width:360px){.meeting-recorder-fields{grid-template-columns:1fr}}

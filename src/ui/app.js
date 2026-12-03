@@ -1,8 +1,9 @@
 import {esc, today, dateKey, dayLabel, currentProject, icon, badge, sizeLabel, fileMatches, visibleFiles, fileCategory, compareFiles, fileSearchMarkup, notify, request, materialScanStatus} from './shared.js';
 import {renderMarkdown} from './markdown.js';
-import {materialBrowser,materialTagsMarkup,folderMarkup} from './material-browser.js';
+import {materialBrowser,materialTagsMarkup,folderMarkup,materialKey} from './material-browser.js';
+import {createMeetingHistory} from './meetings.js';
 
-const navigation = [ ['overview','项目概览','overview'], ['files','资料库','files'], ['requirements','需求清单','requirements'], ['records','工作记录','records'], ['reports','日报','reports'], ['codex','Codex 收录','codex'] ];
+const navigation = [ ['overview','项目概览','overview'], ['files','资料库','files'], ['requirements','需求清单','requirements'], ['records','工作记录','records'], ['reports','日报','reports'], ['codex','Codex 收录','codex'], ['meetings','会议纪要','microphone'] ];
 let state={projects:[],settings:{}}, route='overview', fileQuery='', fileKind='', fileDate='', fileGroup='', recordDate=today(), reportDate=today(), codexDate=today(), codexResult=null;
 let dailyBusy=false, uiDay=today();
 let organizeMode='append';
@@ -12,10 +13,11 @@ const recordRangeError=()=>recordDate&&recordEndDate&&recordDate>recordEndDate?'
 function recordQuery(p){const date=recordSingleDate();return {startDate:recordDate,endDate:recordEndDate,versionId:date?dailyVersion(p,date)?.id||'':''};}
 const dailyVersionSelections=new Map();
 const dailyVersionKey=(p,date)=>`${p.id}:${date}`;
+const dailyVersionOptions=(p,date)=>p.dailyVersions?.[date]||p.dailyHistory?.[date]||[];
 function dailyVersion(p,date){const versions=p.dailyHistory?.[date]||[],selected=dailyVersionSelections.get(dailyVersionKey(p,date));return versions.find(row=>row.id===selected)||versions.at(-1);}
-function oldDailyVersion(p,date){const version=dailyVersion(p,date);return !!version&&version.id!==p.dailyHistory[date].at(-1).id;}
+function oldDailyVersion(p,date){const version=dailyVersion(p,date);return !!version&&version.id!==dailyVersionOptions(p,date).at(-1)?.id;}
 function versionSelect(p,date){
-  const versions=p.dailyHistory?.[date]||[],selected=dailyVersion(p,date);if(!versions.length)return '';
+  const versions=dailyVersionOptions(p,date),selected=dailyVersion(p,date);if(!versions.length)return '';
   return `<select id="daily-version" data-date="${esc(date)}" aria-label="选择已保存版本">${[...versions].reverse().map(row=>`<option value="${esc(row.id)}" ${row.id===selected.id?'selected':''}>${esc(requirementTime(row.savedAt))} · 第 ${row.number} 版${row.legacy?' · 历史档案':''}</option>`).join('')}</select>`;
 }
 function dailyViewProject(p,date){
@@ -29,9 +31,10 @@ let codexContext='',originalRequestToken=0;
 const materialScans=new Map();
 const materialFolders=new Map();let fileTag='';
 let deferredMaterialView=false;
-let refreshSequence=0;
+let refreshSequence=0, renderedViewKey='';
 const $=id=>document.getElementById(id);
 const project=()=>currentProject(state);
+const meetingHistory=createMeetingHistory({workspace:$('workspace'),summaryDestination:meetingSummaryDestination});
 const cycleName=p=>(p.cycles||[]).find(c=>c.id===p.activeCycleId)?.name || '首次交付';
 const actionButton=(action,label,iconName,extra='',variant='')=>`<button class="btn ${variant}" data-action="${action}" ${extra}>${iconName?icon(iconName,16):''}${esc(label)}</button>`;
 const empty=(title,description,button='',iconName='files')=>`<div class="empty-state"><div class="empty-icon">${icon(iconName,27)}</div><h3>${esc(title)}</h3><p>${esc(description)}</p>${button}</div>`;
@@ -73,21 +76,34 @@ function syncCodexDate(p){
   if(date!==codexDate){codexDate=date;resetOriginalConversation();}
 }
 function selectCodexDate(date){if(!validDate(date))return;codexDateSelections.set(codexContext,date);if(date!==codexDate){codexDate=date;resetOriginalConversation();}}
+function stateRequest(){
+  const payload={view:route};
+  if(route==='records')Object.assign(payload,{startDate:recordDate,endDate:recordEndDate});
+  if(route==='reports')payload.date=reportDate;
+  if(['records','reports','requirements'].includes(route))payload.versions=Object.fromEntries(dailyVersionSelections);
+  if(route==='codex')payload.codexDates=Object.fromEntries(codexDateSelections);
+  return payload;
+}
 async function refresh(renderView=true){
   const sequence=++refreshSequence;
   const focusId=document.activeElement?.id, selectionStart=document.activeElement?.selectionStart, selectionEnd=document.activeElement?.selectionEnd, scrollY=window.scrollY;
-  const priorProject=project(),priorProjectId=priorProject?.id;let next;
-  try{next=await request('state');}catch(error){if(sequence!==refreshSequence)return;throw error;}
+  const payload=stateRequest(),viewKey=JSON.stringify(payload),workspace=$('workspace');
+  if(renderView&&viewKey!==renderedViewKey)workspace.inert=true;
+  const priorProjectId=project()?.id;let next;
+  try{next=await request('state',payload);}catch(error){if(sequence!==refreshSequence)return;workspace.inert=false;throw error;}
   if(sequence!==refreshSequence)return;
   state=next;
+  $('add-project').hidden=!!state.obsidian;
+  document.querySelector('.project-manage').hidden=!!state.obsidian;
+  $('topbar-model-action').hidden=!!state.obsidian;
   const p=project();if(priorProjectId&&p?.id!==priorProjectId){fileQuery='';fileKind='';fileDate='';fileGroup='';fileTag='';}
-  if(p&&priorProject&&p.id===priorProjectId)for(const [date,versions] of Object.entries(priorProject.dailyHistory||{})){const key=dailyVersionKey(p,date);if(dailyVersionSelections.get(key)===versions.at(-1)?.id&&p.dailyHistory?.[date]?.at(-1)?.id!==versions.at(-1)?.id)dailyVersionSelections.delete(key);}
   syncCodexDate(p);
   $('project-select').innerHTML=state.projects.length ? state.projects.map(p=>`<option value="${esc(p.id)}">${esc(p.name)}</option>`).join(''):'<option value="">'+(state.archivedProjects?.length?'暂无关注项目':'尚未关联项目')+'</option>';
   if(p) $('project-select').value=p.id;
   $('breadcrumb-project').textContent=p?.name||'我的项目';
   renderNavigation();
-  if(renderView){deferredMaterialView=false;render();const focused=focusId&&$(focusId);if(focused){focused.focus({preventScroll:true});if(typeof selectionStart==='number'&&typeof focused.setSelectionRange==='function'&&!['date','number','checkbox','radio'].includes(focused.type))focused.setSelectionRange(selectionStart,selectionEnd);}window.scrollTo({top:scrollY});}
+  workspace.inert=false;
+  if(renderView){deferredMaterialView=false;render();renderedViewKey=viewKey;const focused=focusId&&$(focusId);if(focused){focused.focus({preventScroll:true});if(typeof selectionStart==='number'&&typeof focused.setSelectionRange==='function'&&!['date','number','checkbox','radio'].includes(focused.type))focused.setSelectionRange(selectionStart,selectionEnd);}window.scrollTo({top:scrollY});}
   else if(['files','overview'].includes(route))deferredMaterialView=true;
 }
 async function refreshHistoryView(focusId=''){
@@ -96,10 +112,13 @@ async function refreshHistoryView(focusId=''){
 }
 function renderNavigation(){
   const p=project();
-  $('navigation').innerHTML=navigation.map(([id,label,glyph])=>{const count=id==='files'?safeFiles(p||{}).length:id==='requirements'?p?.requirements?.filter(r=>r.status!=='已完成').length:id==='records'?p?.records?.filter(r=>r.date===today()).length:null;return `<button class="nav-item ${route===id?'active':''}" data-route="${id}" ${route===id?'aria-current="page"':''}>${icon(glyph,19)}<span>${label}</span>${count?`<span class="nav-count">${count}</span>`:''}</button>`;}).join('');
+  const counts={files:p?.materialCount??safeFiles(p).length,requirements:p?.openRequirementCount??p?.requirements?.filter(r=>r.status!=='已完成').length,records:p?.todayRecordCount??p?.records?.filter(r=>r.date===today()).length};
+  const items=state.obsidian?navigation.filter(([id])=>id==='overview'||id==='files'):navigation.filter(([id])=>id!=='meetings'||state.meetingsAvailable);
+  $('navigation').innerHTML=items.map(([id,label,glyph])=>{const count=counts[id];return `<button class="nav-item ${route===id?'active':''}" data-route="${id}" ${route===id?'aria-current="page"':''}>${icon(glyph,19)}<span>${label}</span>${count?`<span class="nav-count">${count}</span>`:''}</button>`;}).join('');
 }
 function renderGlobalActions(){
   const menu=$('global-actions');if(!menu)return;
+  if(state.obsidian){menu.innerHTML=actionButton('data-open','打开 Obsidian 项目目录','files','','global-action');return;}
   const disabled=dailyBusy||!state.projects.length;
   menu.innerHTML=`<div class="global-actions-label">全部项目</div>${actionButton('daily-all',dailyBusy?'整理中…':'整理今天全部项目','refresh',`${disabled?'disabled':''} aria-busy="${dailyBusy}"`,'global-action')}${actionButton('daily-report-all','全部项目日报','reports',!state.projects.length?'disabled':'','global-action')}${actionButton('summary-preset','模型整理预设','edit','','global-action')}${actionButton('material-settings','资料展示设置','files','','global-action')}${actionButton('local-data','本地数据','files','','global-action')}`;
 }
@@ -115,8 +134,16 @@ function dailyStatusText(p,date){
 function render(){
   renderGlobalActions();
   const p=project();
+  if(state.obsidian){
+    if(!p){$('workspace').innerHTML=empty('暂无 Obsidian 项目','在项目目录下为每个项目建一个文件夹。');return;}
+    if(route==='files')renderFiles(p);
+    else $('workspace').innerHTML=heading('OBSIDIAN',p.name,'',actionButton('open-directory','打开项目目录','files'))+
+      (p.markdown?`<section class="panel panel-body markdown-body">${renderMarkdown(noteBody(p.markdown))}</section>`:
+        empty('暂无项目概览','在 Obsidian 的项目文件夹内建立「项目概览.md」。',actionButton('open-directory','打开项目目录','files')));
+    return;
+  }
   if(!p){renderWelcome();return;}
-  ({overview:renderOverview,files:renderFiles,requirements:renderRequirements,records:renderRecords,reports:renderReports,codex:renderCodex}[route]||renderOverview)(p);
+  ({overview:renderOverview,files:renderFiles,requirements:renderRequirements,records:renderRecords,reports:renderReports,codex:renderCodex,meetings:renderMeetings}[route]||renderOverview)(p);
   if(route==='overview') {
     const date=today(),day=p.dailyDesk?.days?.[date]||{},rem=p.carryover||[],overview=p.dailyDesk?.overview;
     const savedDate=p.dailyDesk?.overviewDate,savedAt=savedDate&&p.dailyDesk?.days?.[savedDate]?.organizedAt;
@@ -125,17 +152,36 @@ function render(){
   }
   if(state.recoveryWarning)$('workspace').insertAdjacentHTML('afterbegin',`<div class="notice warning">${esc(state.recoveryWarning)}</div>`);
 }
+function renderMeetings(p){
+  $('workspace').innerHTML=heading('MEETINGS','会议纪要','',actionButton('record-meeting','录制会议','microphone','','primary'))+
+    '<section data-meeting-history><div class="meeting-page-error" role="alert"></div><div class="meeting-history-grid"><aside class="panel meeting-history-archive"><h2>历史会议</h2><div class="meeting-history-list" aria-label="项目历史会议"></div></aside><section class="panel meeting-history-detail" aria-label="会议详情"></section></div></section>';
+  meetingHistory.mount(p);
+}
+function meetingSummaryDestination(){
+  const model=state.modelSettings||{};
+  if(!model.enabled || (model.keyRequired&&!model.keyConfigured))return null;
+  return {provider:model.provider,baseUrl:model.baseUrl,model:model.model};
+}
 function renderWelcome(){
   if(state.archivedProjects?.length){$('workspace').innerHTML=heading('PROJECT OVERVIEW','暂无关注项目','')+empty('项目已归档','可在管理项目中恢复查看历史记录。',actionButton('manage-projects','管理项目',null,'','primary'));return;}
   $('workspace').innerHTML=`<div class="welcome"><div class="welcome-hero"><div><div class="eyebrow">A QUIETER WAY TO WORK</div><h1>工作照常进行，<br><em>记录自然归位。</em></h1><p class="welcome-intro">关联客户资料与开发目录。让分散的信息，成为清晰的需求、工作记录和项目进度。</p>${actionButton('new-project','关联第一个项目','plus','','primary')}<p class="subtext">保留你在 Codex 中的工作习惯。</p></div><div class="welcome-art" aria-hidden="true"><div class="art-label">一个项目 · 两个目录</div><div class="art-file">${icon('files',25)}<div>原始资料<small>只读关联，随时查找</small></div></div><div class="art-file">${icon('codex',25)}<div>项目开发<small>关注成果与有效变化</small></div></div><div class="art-file">${icon('records',25)}<div>FDE 管理档案<small>资料索引、需求、每日记录</small></div></div></div></div><div class="welcome-foot"><div>${icon('search',23)}<h3>资料触手可及</h3><p>检索名称、用途和已提取正文，快速复制文件或路径。</p></div><div>${icon('records',23)}<h3>只记有效工作</h3><p>多轮处理归到同一事项，跨天保留进展，日报简洁可读。</p></div><div>${icon('flag',23)}<h3>下一步有迹可循</h3><p>看清当前阶段、剩余事项和阻塞，不用猜测完成百分比。</p></div></div></div>`;
 }
 function renderOverview(p){
-  const files=safeFiles(p), reqs=p.requirements||[], recs=sortedRecords(p), deliveries=p.deliveries||[];
+  const reqs=p.requirements||[], recs=p.records||[], deliveries=p.deliveries||[], date=today();
+  const materialCount=p.materialCount??safeFiles(p).length, openRequirements=p.openRequirementCount??reqs.filter(r=>r.status!=='已完成').length;
+  const pendingRequirements=p.pendingRequirementCount??reqs.filter(r=>r.status==='待确认').length;
+  const todayRecords=p.todayRecordCount??recs.filter(r=>r.date===date).length, confirmedRecords=p.confirmedTodayRecordCount??recs.filter(r=>r.date===date&&r.confirmed).length;
   const running=dailyBusy||p.dailyDesk?.days?.[today()]?.status==='running';
   $('workspace').innerHTML=heading('PROJECT OVERVIEW',p.name,'',actionButton('edit-project','编辑项目','edit'),`<select id="organize-mode" aria-label="整理方式" ${running?'disabled':''}><option value="append" ${organizeMode==='append'?'selected':''}>追加更新</option><option value="replace" ${organizeMode==='replace'?'selected':''}>重新整理当天</option></select>`+actionButton('daily-current',running?'整理中…':'整理当前项目','refresh',running?'disabled':'','primary overview-organize'))+
-  `<div class="overview-grid overview-compact"><div><div class="stats-row"><div class="stat"><div class="stat-meta">${icon('files',17)}<span>资料索引</span></div><div class="stat-value">${files.length}</div><div class="stat-title">原始与补充资料、成果</div></div><div class="stat"><div class="stat-meta">${icon('requirements',17)}<span>需求事项</span></div><div class="stat-value">${reqs.filter(r=>r.status!=='已完成').length}</div><div class="stat-title">${reqs.filter(r=>r.status==='待确认').length} 项待确认</div></div><div class="stat"><div class="stat-meta">${icon('records',17)}<span>今日记录</span></div><div class="stat-value">${recs.filter(r=>r.date===today()).length}</div><div class="stat-title">${recs.filter(r=>r.date===today()&&r.confirmed).length} 项已确认</div></div></div></div><div><section class="panel overview-directories"><div class="panel-head"><div><h2>关联目录</h2>${materialScanMarkup(p)}</div>${materialRefreshButton('small')}</div><div class="panel-body">${[['source','原始资料',p.sourceDir],['dev','项目开发',p.devDir],['management','管理档案',p.managementDir||state.dataDir||state.settings?.dataDir||'由 FDE Desk 在本机维护']].map(([kind,label,path])=>`<div class="directory-item"><div class="directory-title">${esc(label)}${kind==='source'?'<span class="badge neutral">只读关联</span>':''}</div><div class="directory-path">${esc(path)}</div>${kind==='dev'&&p.indexArtifacts!==false&&p.artifactDir&&p.artifactDir!==p.devDir?`<div class="directory-path">成果关注：${esc(p.artifactDir)}</div>`:''}<div class="directory-operations"><button class="link-btn" data-action="open-directory" data-kind="${kind}">打开目录</button><button class="link-btn" data-action="copy-directory" data-kind="${kind}">复制路径</button></div></div>`).join('')}</div></section></div><section class="panel span-full"><div class="panel-head"><div><h2>交付记录</h2><div class="caption">开发完成、自测通过和客户验收分别确认</div></div>${actionButton('new-delivery','记录交付','plus','','small')}</div><div class="panel-body">${deliveries.length?[...deliveries].reverse().map(d=>`<div class="delivery-row"><div class="actions"><strong>${esc(d.version||d.name||'版本交付')}</strong>${badge(d.status||'已交付')}<span class="small-text muted">${dayLabel(d.date||d.createdAt)}</span></div><p>${esc(d.description||d.summary||'')}</p>${d.path||d.sourceRef?`<div class="directory-path">${esc(d.path||d.sourceRef)}</div>`:''}</div>`).join(''):'<div class="empty-inline">尚未记录交付。完成第一版交付时，记下版本与待验证事项。</div>'}</div></section></div>`;
+  `<div class="overview-grid overview-compact"><div><div class="stats-row"><div class="stat"><div class="stat-meta">${icon('files',17)}<span>资料索引</span></div><div class="stat-value">${materialCount}</div><div class="stat-title">原始与补充资料、成果</div></div><div class="stat"><div class="stat-meta">${icon('requirements',17)}<span>需求事项</span></div><div class="stat-value">${openRequirements}</div><div class="stat-title">${pendingRequirements} 项待确认</div></div><div class="stat"><div class="stat-meta">${icon('records',17)}<span>今日记录</span></div><div class="stat-value">${todayRecords}</div><div class="stat-title">${confirmedRecords} 项已确认</div></div></div></div><div><section class="panel overview-directories"><div class="panel-head"><div><h2>关联目录</h2>${materialScanMarkup(p)}</div>${materialRefreshButton('small')}</div><div class="panel-body">${[['source','原始资料',p.sourceDir],['dev','项目开发',p.devDir],['management','管理档案',p.managementDir||state.dataDir||state.settings?.dataDir||'由 FDE Desk 在本机维护']].map(([kind,label,path])=>`<div class="directory-item"><div class="directory-title">${esc(label)}${kind==='source'?'<span class="badge neutral">只读关联</span>':''}</div><div class="directory-path">${esc(path)}</div>${kind==='dev'&&p.indexArtifacts!==false&&p.artifactDir&&p.artifactDir!==p.devDir?`<div class="directory-path">成果关注：${esc(p.artifactDir)}</div>`:''}<div class="directory-operations"><button class="link-btn" data-action="open-directory" data-kind="${kind}">打开目录</button><button class="link-btn" data-action="copy-directory" data-kind="${kind}">复制路径</button></div></div>`).join('')}</div></section></div><section class="panel span-full"><div class="panel-head"><div><h2>交付记录</h2><div class="caption">开发完成、自测通过和客户验收分别确认</div></div>${actionButton('new-delivery','记录交付','plus','','small')}</div><div class="panel-body">${deliveries.length?[...deliveries].reverse().map(d=>`<div class="delivery-row"><div class="actions"><strong>${esc(d.version||d.name||'版本交付')}</strong>${badge(d.status||'已交付')}<span class="small-text muted">${dayLabel(d.date||d.createdAt)}</span></div><p>${esc(d.description||d.summary||'')}</p>${d.path||d.sourceRef?`<div class="directory-path">${esc(d.path||d.sourceRef)}</div>`:''}</div>`).join(''):'<div class="empty-inline">尚未记录交付。完成第一版交付时，记下版本与待验证事项。</div>'}</div></section></div>`;
 }
 function renderFiles(p){
+  if(state.obsidian){
+    $('workspace').innerHTML=heading('OBSIDIAN','资料库','',materialRefreshButton())+
+      `<div class="toolbar"><div class="search-box">${icon('search',18)}<input id="file-search" type="search" value="${esc(fileQuery)}" placeholder="搜索文件名或目录" aria-label="搜索资料"></div></div><div id="material-location"></div><div id="file-results"></div>`;
+    renderFileRows(p);
+    return;
+  }
   $('workspace').innerHTML=heading('MATERIAL LIBRARY','资料库','',materialRefreshButton()+actionButton('paste-material','粘贴收录','copy')+actionButton('add-files','导入补充资料','upload','','primary'))+
   `${materialScanMarkup(p)}<div class="toolbar"><div class="search-box">${icon('search',18)}<input id="file-search" type="search" value="${esc(fileQuery)}" placeholder="搜索文件名、用途、正文… 多词用空格分开" aria-label="搜索资料"></div><div class="filters"><select id="file-group" aria-label="文件类别"><option value="">全部格式</option>${['文档','表格','图片','压缩包','其他'].map(k=>`<option ${fileGroup===k?'selected':''}>${k}</option>`).join('')}</select><select id="file-kind" aria-label="资料类型"><option value="">全部类型</option>${['原始资料','补充资料','开发成果'].map(k=>`<option ${fileKind===k?'selected':''}>${k}</option>`).join('')}</select><input id="file-date" type="date" value="${esc(fileDate)}" aria-label="按日期筛选" title="按日期筛选"></div></div>${p.scanWarning?`<div class="notice warning">${esc(p.scanWarning)}</div>`:''}<div class="material-browser-controls"><select id="file-tag" aria-label="资料标签"><option value="">全部标签</option></select></div><div id="material-location"></div><div id="file-results"></div><div class="drop-zone" id="drop-zone">${icon('upload',17)} 将文件拖到工作台，复制收录到当前项目的补充资料</div>`;
   renderFileRows(p);
@@ -145,6 +191,13 @@ function renderFileRows(p=project()){
   const browser=materialBrowser(p,materialFolders.get(p.id),fileQuery,fileGroup,fileTag);materialFolders.set(p.id,browser.key);
   const all=browser.all,files=browser.files.filter(f=>(!fileKind||f.kind===fileKind)&&(!fileDate||dateKey(f.importedAt||f.createdAt||f.mtime||'')===fileDate));
   const folders=browser.folders.filter(f=>!fileKind||f.kind===fileKind);
+  if(state.obsidian){
+    $('material-location').innerHTML=browser.breadcrumbs;
+    const directories=folders.map(folder=>`<article class="material-folder"><div class="material-folder-main">${icon('files',23)}<button class="file-name" data-material-folder="${esc(materialKey(folder))}">${esc(folder.root?p.name:folder.name)}</button></div></article>`).join('');
+    const notes=files.map(file=>`<article class="material-folder"><div class="material-folder-main">${fileToken(file)}<button class="file-name" data-action="preview-file" data-file="${esc(file.id)}" title="${esc(file.relativePath)}">${esc(file.name)}</button></div></article>`).join('');
+    $('file-results').innerHTML=directories||notes?`<div class="material-folder-grid">${directories}${notes}</div>`:empty('暂无资料','');
+    return;
+  }
   if($('file-tag'))$('file-tag').innerHTML='<option value="">全部标签</option>'+browser.tagLabels.map(tag=>`<option ${tag===fileTag?'selected':''}>${esc(tag)}</option>`).join('');
   if($('material-location'))$('material-location').innerHTML=browser.breadcrumbs+materialTagsMarkup(browser.currentFolder||{});
 
@@ -196,9 +249,9 @@ function renderRequirements(p){
   const view=requirementView(p),{items,questions,active,resolved}=view;
   const modelReady=state.modelSettings?.enabled&&(state.modelSettings?.keyConfigured||state.modelSettings?.keyRequired===false);
   const running=dailyBusy||p.dailyDesk?.days?.[today()]?.status==='running';
-  const hasMaterials=safeFiles(p).some(file=>!file.missing&&['原始资料','补充资料'].includes(file.kind)),hasInput=hasMaterials||!!p.codex?.threadId;
+  const hasMaterials=p.hasRequirementMaterials??safeFiles(p).some(file=>['原始资料','补充资料'].includes(file.kind)),hasInput=hasMaterials||!!p.codex?.threadId;
   $('workspace').innerHTML=heading('REQUIREMENTS','需求清单','',actionButton('copy-requirements','复制需求摘要','copy',items.length||questions.length||active.length?'':'disabled','primary'))+
-  `<div class="requirement-time-filter"><label for="requirement-after">日期 <input id="requirement-after" type="date" value="${esc(view.date)}"></label>${historySelect('requirement-history',[...new Set([...Object.keys(p.dailyHistory||{}),...[...(p.requirements||[]),...(p.requirementConfirmations||[])].map(requirementItemDate).filter(Boolean)])].sort((a,b)=>b.localeCompare(a)),view.date)}${actionButton('today-requirement-filter','当日',null,'',p.requirementsDateMode!=='date'&&p.requirementsDateMode!=='all'?'small active':'small')}${actionButton('clear-requirement-filter','全部日期',null,'',!view.filtered?'small active':'small')}${view.undated?`<button id="requirement-undated" class="link-btn" data-action="clear-requirement-filter">无日期 ${view.undated}</button>`:''}</div>`+
+  `<div class="requirement-time-filter"><label for="requirement-after">日期 <input id="requirement-after" type="date" value="${esc(view.date)}"></label>${historySelect('requirement-history',[...new Set([...(p.requirementHistoryDates??Object.keys(p.dailyHistory||{})),...[...(p.requirements||[]),...(p.requirementConfirmations||[])].map(requirementItemDate).filter(Boolean)])].sort((a,b)=>b.localeCompare(a)),view.date)}${actionButton('today-requirement-filter','当日',null,'',p.requirementsDateMode!=='date'&&p.requirementsDateMode!=='all'?'small active':'small')}${actionButton('clear-requirement-filter','全部日期',null,'',!view.filtered?'small active':'small')}${view.undated?`<button id="requirement-undated" class="link-btn" data-action="clear-requirement-filter">无日期 ${view.undated}</button>`:''}</div>`+
   `<section class="panel requirement-section" aria-labelledby="requirement-business-title"><div class="panel-head requirement-section-head"><div><h2 id="requirement-business-title">业务需求 <span>${items.length}</span></h2></div><button class="link-btn" data-action="new-requirement">${icon('plus',13)}补充需求</button></div>`+
   (items.length?`<div class="requirement-list panel-body requirement-scroll" role="region" aria-label="业务需求列表" tabindex="0">${items.map((r,i)=>`<article class="requirement-card" data-requirement="${esc(r.id)}"><div class="requirement-head"><div><h3>${esc(r.title)}</h3></div><div class="actions">${badge(r.status)}<button class="link-btn" data-action="edit-requirement" data-item="${esc(r.id)}" aria-label="编辑 ${esc(r.title)}">编辑 ${icon('edit',13)}</button></div></div><p class="description">${esc(r.description||'暂无补充说明')}</p>${requirementTimeMarkup(r)}${requirementSourceMarkup(p,r)}</article>`).join('')}</div>`:view.filtered?empty('当日暂无业务需求','','','requirements'):empty(!hasInput?'先补充业务资料':running?'正在整理业务需求':!modelReady?'先配置整理模型':'等待业务需求整理',!hasInput?'提供客户业务资料，或关联包含初次业务沟通的 Codex 会话。':running?'整理完成后会自动显示，无需手动填写。':!modelReady?'请在顶部模型设置中配置整理模型。':'在项目概览点击整理当前项目后，需求会显示在这里。',!hasInput?actionButton('add-files','补充资料','upload','','small')+actionButton('bind-codex','关联会话','link','','small'):'','requirements'))+`</section>`+
   `<section id="requirement-questions" class="panel requirement-questions" aria-labelledby="requirement-questions-title"><div class="panel-head"><h2 id="requirement-questions-title">待确认问题 <span>${questions.length+active.length}</span></h2></div><div class="panel-body requirement-scroll" role="region" aria-label="待确认问题列表" tabindex="0">${active.map(item=>confirmationMarkup(p,item)).join('')}${questions.map(({text,item})=>`<div class="requirement-question" data-requirement="${esc(item.id)}"><div><p>${esc(text)}</p><span>对应需求：${esc(item.title)}</span>${requirementTimeMarkup(item)}</div><button class="link-btn" data-action="edit-requirement" data-item="${esc(item.id)}" aria-label="编辑 ${esc(item.title)} 的待确认问题">编辑</button></div>`).join('')}${!active.length&&!questions.length?`<div class="empty-inline">${view.filtered?'当日暂无待确认问题。':(p.requirements||[]).length?'暂无已整理出的待确认问题。':'业务需求与暂缓事项整理后，会集中显示在这里。'}</div>`:''}${resolved.length?`<details id="requirement-resolved" class="requirement-resolved"><summary>已解决事项 (${resolved.length})</summary>${resolved.map(item=>confirmationMarkup(p,item,true)).join('')}</details>`:''}</div></section>`;
@@ -242,7 +295,7 @@ async function organizeDaily(all=false,date=today(),recover=false){
   }
   finally{dailyBusy=false;render();}
 }
-function historyDates(p){return [...new Set([...(p.records||[]).map(item=>item.date),...(p.reports||[]).map(item=>item.date),...Object.keys(p.dailyHistory||{}),...(p.codex?.dailySummaries||[]).map(item=>item.date),...Object.entries(p.dailyDesk?.days||{}).filter(([,day])=>day.digest?.reportText).map(([date])=>date)])].filter(validDate).sort((a,b)=>b.localeCompare(a));}
+function historyDates(p){return p.historyDates??[...new Set([...(p.records||[]).map(item=>item.date),...(p.reports||[]).map(item=>item.date),...Object.keys(p.dailyHistory||{}),...(p.codex?.dailySummaries||[]).map(item=>item.date),...Object.entries(p.dailyDesk?.days||{}).filter(([,day])=>day.digest?.reportText).map(([date])=>date)])].filter(validDate).sort((a,b)=>b.localeCompare(a));}
 function historySelect(id,dates,selected){return dates.length?`<select id="${id}" aria-label="选择历史日期"><option value="">历史日期</option>${dates.map(date=>`<option value="${esc(date)}" ${date===selected?'selected':''}>${esc(date)}</option>`).join('')}</select>`:'';}
 function renderRecords(p){
   const original=p,date=recordSingleDate(),readonly=!!date&&oldDailyVersion(p,date),error=recordRangeError();if(date)p=dailyViewProject(p,date);
@@ -286,18 +339,19 @@ async function ensureReportContent(p,date){
   finally{reportPending.delete(key);const current=project();if(route==='reports'&&current?.id===p.id&&reportDate===date&&reportSignature(current,date)!==signature)void ensureReportContent(current,date);}
 }
 function renderReports(p){
-  const original=p,readonly=oldDailyVersion(p,reportDate),savedReports=p.reports;p=dailyViewProject(p,reportDate);
+  const original=p,readonly=oldDailyVersion(p,reportDate);
+  const savedDates=p.savedReportDates??(p.reports||[]).map(r=>r.date).sort().reverse().slice(0,12);
+  p=dailyViewProject(p,reportDate);
   const records=(p.records||[]).filter(r=>r.date===reportDate), confirmed=records.filter(r=>r.confirmed), auto=records.filter(automaticRecord), text=reportText(p),saved=(p.reports||[]).find(r=>r.date===reportDate),key=reportKey(p),editing=reportModes.get(key)==='edit',dirty=reportDrafts.has(key)&&(!saved||reportDrafts.get(key)!==saved.text);
   $('workspace').innerHTML=heading('DAILY REPORT','日报','')+
-  `<div class="report-grid"><section class="panel report-document"><div class="report-toolbar"><label class="small-text">工作日期 <input type="date" id="report-date" value="${esc(reportDate)}" aria-label="日报日期"></label>${historySelect('report-history',historyDates(p),reportDate)}<div class="report-toolbar-actions"><div class="report-view-switch" role="group" aria-label="日报显示方式">${actionButton('preview-report','预览',null,`id="report-preview-mode" type="button" aria-pressed="${!editing}"`,'small'+(!editing?' selected':''))}${actionButton('edit-report','编辑原文','edit',`id="report-edit-mode" type="button" aria-pressed="${editing}"`,'small'+(editing?' selected':''))}</div></div></div><div id="report-draft-note" class="report-draft-note ${dirty?'edited':''}">${dirty?'编辑中的草稿':saved?'已保存 · 可继续编辑':'自动草稿 · 待核对'}</div><div id="report-preview" class="markdown-body report-preview" role="article" aria-label="日报预览" ${editing?'hidden':''}>${reportPreviewMarkup(text)}</div><textarea id="report-text" class="report-editor" data-report-key="${esc(key)}" aria-label="日报 Markdown 原文" spellcheck="false" ${editing?'':'hidden'} placeholder="用 Markdown 编辑日报内容…">${esc(text)}</textarea><div class="report-footer">${actionButton('save-report','保存',null)}${actionButton('copy-report','复制','copy')}${actionButton('export-report','导出 Markdown','upload','','primary')}</div></section><aside class="panel report-aside"><div class="eyebrow">${esc(reportDate)}</div><h3>当天工作</h3><div class="report-stat"><span>自动整理</span><strong>${auto.length}</strong></div><div class="report-stat"><span>已核对记录</span><strong>${confirmed.length}</strong></div><button class="link-btn report-record-link" data-action="show-day-records">查看当天工作 ${icon('arrow',14)}</button><div class="saved-reports"><h3>已保存日报</h3>${p.reports?.length?[...p.reports].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,12).map(r=>`<button class="saved-report" data-action="open-report" data-date="${esc(r.date)}">${esc(r.date)} ${icon('arrow',13)}</button>`).join(''):'<p>尚无已保存日报。</p>'}</div></aside></div>`;
+  `<div class="report-grid"><section class="panel report-document"><div class="report-toolbar"><label class="small-text">工作日期 <input type="date" id="report-date" value="${esc(reportDate)}" aria-label="日报日期"></label>${historySelect('report-history',historyDates(p),reportDate)}<div class="report-toolbar-actions"><div class="report-view-switch" role="group" aria-label="日报显示方式">${actionButton('preview-report','预览',null,`id="report-preview-mode" type="button" aria-pressed="${!editing}"`,'small'+(!editing?' selected':''))}${actionButton('edit-report','编辑原文','edit',`id="report-edit-mode" type="button" aria-pressed="${editing}"`,'small'+(editing?' selected':''))}</div></div></div><div id="report-draft-note" class="report-draft-note ${dirty?'edited':''}">${dirty?'编辑中的草稿':saved?'已保存 · 可继续编辑':'自动草稿 · 待核对'}</div><div id="report-preview" class="markdown-body report-preview" role="article" aria-label="日报预览" ${editing?'hidden':''}>${reportPreviewMarkup(text)}</div><textarea id="report-text" class="report-editor" data-report-key="${esc(key)}" aria-label="日报 Markdown 原文" spellcheck="false" ${editing?'':'hidden'} placeholder="用 Markdown 编辑日报内容…">${esc(text)}</textarea><div class="report-footer">${actionButton('save-report','保存',null)}${actionButton('copy-report','复制','copy')}${actionButton('export-report','导出 Markdown','upload','','primary')}</div></section><aside class="panel report-aside"><div class="eyebrow">${esc(reportDate)}</div><h3>当天工作</h3><div class="report-stat"><span>自动整理</span><strong>${auto.length}</strong></div><div class="report-stat"><span>已核对记录</span><strong>${confirmed.length}</strong></div><button class="link-btn report-record-link" data-action="show-day-records">查看当天工作 ${icon('arrow',14)}</button><div class="saved-reports"><h3>已保存日报</h3>${savedDates.length?savedDates.map(date=>`<button class="saved-report" data-action="open-report" data-date="${esc(date)}">${esc(date)} ${icon('arrow',13)}</button>`).join(''):'<p>尚无已保存日报。</p>'}</div></aside></div>`;
   $('report-history')?.insertAdjacentHTML('afterend',versionSelect(original,reportDate));
   if(readonly){$('report-draft-note').textContent='历史版本 · 只读';for(const button of $('workspace').querySelectorAll('[data-action="save-report"],[data-action="edit-report"]'))button.disabled=true;$('report-text').readOnly=true;}
-  const list=$('workspace').querySelector('.saved-reports');if(list)list.innerHTML='<h3>已保存日报</h3>'+[...savedReports].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,12).map(r=>`<button class="saved-report" data-action="open-report" data-date="${esc(r.date)}">${esc(r.date)} ${icon('arrow',13)}</button>`).join('');
   void ensureReportContent(p,reportDate);
 }
 function renderCodex(p){
   const bound=p.codex?.threadId,summary=summaryFor(p,codexDate),items=(summary?.items||[]).map((item,index)=>({item,index})).filter(({item})=>!summaryDismissed(p,codexDate,item)),status={state:p.dailyDesk?.days?.[codexDate]?.status||'idle',message:p.dailyDesk?.days?.[codexDate]?.message||''},running=dailyBusy||status.state==='running',modelReady=state.modelSettings?.enabled&&(state.modelSettings?.keyConfigured||state.modelSettings?.keyRequired===false);
-  const dates=[...new Set([today(),...Object.keys(p.dailyDesk?.days||{}),...codexWorkDates(p)])].sort((a,b)=>b.localeCompare(a));
+  const dates=p.codexDates??[...new Set([today(),...Object.keys(p.dailyDesk?.days||{}),...codexWorkDates(p)])].sort((a,b)=>b.localeCompare(a));
   const statusText=dailyStatusText(p,codexDate);
   $('workspace').innerHTML=heading('DAILY CAPTURE','Codex 收录','',actionButton('paste-record','粘贴有效内容','copy')+actionButton('summary-rules','整理规则','records'))+
   `<section class="panel codex-binding"><div><div class="binding-title">${icon('codex',21)}${bound?'已关联 · 手动整理':'关联你正在使用的会话'}</div><div class="binding-path">${bound?'整理同一开发目录的当日对话，包含已归档会话。':''}开发目录：${esc(p.devDir)}</div></div>${actionButton('bind-codex',bound?'更换会话':'选择会话','link','','small')}</section>
@@ -494,9 +548,16 @@ function recordForm(input={}){
 }
 function deliveryForm(){const p=project();showForm('记录交付','记下真实交付，不自动推定客户验收。',`<div class="field-row">${field('version','版本名称','',{required:true,placeholder:'例如：第一版 / v0.2'})}${field('date','交付日期',today(),{type:'date',required:true})}</div>`+field('description','交付内容与待验证事项','',{type:'textarea',rows:4,required:true})+field('path','交付文件 / 目录路径','',{placeholder:'选填'})+field('status','交付状态','已交付',{type:'select',values:['已交付','待客户验证','客户验收通过']}),async values=>{await request('delivery:add',{id:p.id,input:values});await refresh();notify('交付已记录');});}
 function pasteMaterialForm(){const p=project();showForm('粘贴收录','文字按日期保存；收录剪贴板图片时，文字区留空。',field('description','用途介绍','',{placeholder:'例如：客户补充的字段规则'})+field('text','文字内容','',{type:'textarea',rows:8,placeholder:'粘贴客户消息、会议补充或问题说明。\n\n如果剪贴板里是图片，留空后点击收录。'}),async values=>{await request('file:paste',{id:p.id,...values});await refresh();notify('补充资料已收录');},{submitLabel:'收录资料'});}
+const noteBody=text=>text.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,'');
 async function filePreview(fileId){
   const p=project(),f=p.files.find(f=>f.id===fileId);if(!f)return;
   const result=await request('file:preview',{id:p.id,fileId});
+  if(project()?.id!==p.id||route!=='files')return;
+  if(state.obsidian&&f.ext==='.md'&&typeof result.text==='string'&&result.text.trim()){
+    $('preview-content').innerHTML=`<div class="dialog-head"><h2>${esc(f.name)}</h2><button class="icon-btn" data-action="close-preview" aria-label="关闭预览">${icon('close',17)}</button></div><div class="preview-body markdown-body">${renderMarkdown(noteBody(result.text))}</div><div class="dialog-footer">${actionButton('open-file','打开原文件','file',`data-file="${esc(f.id)}"`,'primary')}</div>`;
+    if(!$('preview-dialog').open)$('preview-dialog').showModal();
+    return;
+  }
   const body=result.type==='image'&&result.dataUrl?`<img class="preview-image" src="${esc(result.dataUrl)}" alt="${esc(f.name)}">`:result.type==='text'||(typeof result.text==='string'&&result.text.trim())?`<pre class="preview-text">${esc(result.text)}</pre>`:`<div class="notice">${esc(result.message||'此格式暂不支持内置预览，可打开原文件或复制路径交给 Codex。')}</div>${f.description?`<p class="preview-text">${esc(f.description)}</p>`:''}`;
   $('preview-content').innerHTML=`<div class="dialog-head"><div><h2>${esc(f.name)}</h2><p>${esc(f.description||'尚未添加用途介绍')}</p></div><button class="icon-btn" data-action="close-preview" aria-label="关闭预览">${icon('close',17)}</button></div><div class="preview-body"><div class="preview-path">${esc(f.path)}</div>${body}${result.truncated?'<div class="notice warning preview-warning">仅预览部分正文，完整内容请打开原文件。</div>':''}</div><div class="dialog-footer">${actionButton('copy-file-path','复制路径','copy',`data-file="${esc(f.id)}"`)}${actionButton('open-file','打开原文件','file',`data-file="${esc(f.id)}"`,'primary')}</div>`;
   $('preview-dialog').showModal();
@@ -543,6 +604,7 @@ async function handleAction(action,target){
     case 'close-preview':$('preview-dialog').close();break;
     case 'choose-directory':{const path=await request('dialog:directory');if(path)$(`field-${target.dataset.field}`).value=path;break;}
     case 'compact':await request('window:compact');break;
+    case 'record-meeting':await request('window:meeting-panel');break;
     case 'scan':await refreshMaterials();break;
     case 'add-files':{const result=await request('file:add',{id,kind:'补充资料'});if(result){await refresh();notify('补充资料已收录');}break;}
     case 'paste-material':pasteMaterialForm();break;
@@ -619,13 +681,18 @@ document.addEventListener('input',event=>{
 });
 document.addEventListener('change',async event=>{
   const el=event.target;
-  if(el.id==='project-select'){try{await request('project:select',{id:el.value});fileQuery='';fileKind='';fileDate='';fileGroup='';fileTag='';await refresh();}catch(error){notify(error.message,true);}return;}
+  if(el.id==='project-select'){try{await request('project:select',{id:el.value,compact:true});fileQuery='';fileKind='';fileDate='';fileGroup='';fileTag='';await refresh();}catch(error){notify(error.message,true);}return;}
   if(el.id==='file-tag'){fileTag=el.value;renderFileRows();}
   if(el.id==='file-group'){fileGroup=el.value;renderFileRows();}
   if(el.id==='file-kind'){fileKind=el.value;renderFileRows();}
   if(el.id==='file-date'){fileDate=el.value;renderFileRows();}
   if(el.id==='organize-mode'){organizeMode=el.value;return;}
-  if(el.id==='daily-version'){dailyVersionSelections.set(dailyVersionKey(project(),el.dataset.date),el.value);render();return;}
+  if(el.id==='daily-version'){
+    const p=project(),date=el.dataset.date,key=dailyVersionKey(p,date);
+    if(el.value===dailyVersionOptions(p,date).at(-1)?.id)dailyVersionSelections.delete(key);
+    else dailyVersionSelections.set(key,el.value);
+    await refreshHistoryView('daily-version');return;
+  }
   if(el.id==='requirement-after'){try{await saveRequirementFilter(el.value);}catch(error){notify(error.message||String(error),true);}}
   if(el.id==='record-history'){if(el.value){recordDate=el.value;recordEndDate=el.value;await refreshHistoryView();}return;}
   if(el.id==='report-history'){if(el.value){reportDate=el.value;await refreshHistoryView();}return;}
@@ -646,18 +713,51 @@ $('form-dialog').addEventListener('close',()=>{const key=$('field-apiKey');if(ke
 $('preview-dialog').addEventListener('close',renderDeferredMaterials);
 let dragDepth=0;
 document.addEventListener('dragover',event=>{if(event.dataTransfer?.types.includes('Files')){event.preventDefault();event.dataTransfer.dropEffect='copy';}});
-document.addEventListener('dragenter',event=>{if(!event.dataTransfer?.types.includes('Files')||!project())return;event.preventDefault();dragDepth++;if(!$('drag-overlay')){const overlay=document.createElement('div');overlay.id='drag-overlay';overlay.className='drag-overlay';overlay.textContent='松开文件，收录为补充资料';document.body.append(overlay);}});
+document.addEventListener('dragenter',event=>{if(state.obsidian||!event.dataTransfer?.types.includes('Files')||!project())return;event.preventDefault();dragDepth++;if(!$('drag-overlay')){const overlay=document.createElement('div');overlay.id='drag-overlay';overlay.className='drag-overlay';overlay.textContent='松开文件，收录为补充资料';document.body.append(overlay);}});
 document.addEventListener('dragleave',()=>{dragDepth=Math.max(0,dragDepth-1);if(!dragDepth)$('drag-overlay')?.remove();});
-document.addEventListener('drop',async event=>{event.preventDefault();dragDepth=0;$('drag-overlay')?.remove();if(!project()||!event.dataTransfer?.files.length)return;try{const paths=[...event.dataTransfer.files].map(file=>window.fde.getPathForFile(file)).filter(Boolean);if(!paths.length)throw new Error('无法取得文件路径，请使用“导入补充资料”。');await request('file:add',{id:project().id,paths,kind:'补充资料'});await refresh();notify('拖入的资料已收录');}catch(error){notify(error.message,true);}});
+document.addEventListener('drop',async event=>{event.preventDefault();dragDepth=0;$('drag-overlay')?.remove();if(state.obsidian||!project()||!event.dataTransfer?.files.length)return;try{const paths=[...event.dataTransfer.files].map(file=>window.fde.getPathForFile(file)).filter(Boolean);if(!paths.length)throw new Error('无法取得文件路径，请使用“导入补充资料”。');await request('file:add',{id:project().id,paths,kind:'补充资料'});await refresh();notify('拖入的资料已收录');}catch(error){notify(error.message,true);}});
 let changeTimer;
 window.addEventListener('fde-access-restored',()=>void refreshHistoryView());
 function clearPrivateView(){
   dailyVersionSelections.clear();
+  meetingHistory.clear();
+  renderedViewKey='';$('workspace').inert=false;
   state={projects:[],settings:{}};reportDrafts.clear();reportGenerated.clear();reportModes.clear();resetOriginalConversation();
   $('workspace').replaceChildren();$('project-select').replaceChildren();$('breadcrumb-project').textContent='个人档案已锁定';
   for(const id of ['form-dialog','preview-dialog']){$(id)?.close();$(id)?.firstElementChild?.replaceChildren();}
 }
-window.fde?.onChange(event=>{if(event?.accessDenied){clearTimeout(changeTimer);refreshSequence++;clearPrivateView();return;}if(event?.warning)notify(event.warning,true);if(event?.dayChanged){updateTodayLabel();const previous=uiDay;uiDay=event.dayChanged;if(reportDate===previous)reportDate=uiDay;if(codexDate===previous){codexDate=uiDay;codexDateSelections.delete(codexContext);}if(recordDate===previous&&recordEndDate===previous){recordDate=uiDay;recordEndDate=uiDay;}}if(event?.codexUpdated===project()?.id)codexUpdated=true;clearTimeout(changeTimer);changeTimer=setTimeout(async()=>{try{await refresh(!$('form-dialog').open&&!$('preview-dialog').open);}catch(error){notify(error.message,true);}},150);});
+window.fde?.onChange(event=>{
+  if(event?.meetingTabRequested){route='meetings';meetingHistory.select(event.meetingId,event.prepareMinutes?event.projectId:null);void refreshHistoryView();}
+  else if(route==='meetings'&&(event?.meetingsUpdated===project()?.id||event?.meetingSpeechChanged))void meetingHistory.changed();
+  else if(route==='files'&&event?.meetingArchiveUpdated===project()?.id)void refreshHistoryView();
+});
+function scheduleRefresh(){
+  clearTimeout(changeTimer);
+  if(document.hidden)return;
+  changeTimer=setTimeout(async()=>{
+    if(document.hidden)return;
+    try{await refresh(!$('form-dialog').open&&!$('preview-dialog').open);}
+    catch(error){notify(error.message,true);}
+  },100);
+}
+document.addEventListener('visibilitychange',()=>{
+  scheduleRefresh();
+  if(!document.hidden&&route==='meetings')void meetingHistory.changed();
+});
+window.fde?.onChange(event=>{
+  if(event?.accessDenied){clearTimeout(changeTimer);refreshSequence++;clearPrivateView();return;}
+  if(event?.meetingTabRequested||event?.meetingsUpdated||event?.meetingRecordingChanged||event?.meetingSpeechChanged)return;
+  if(event?.warning)notify(event.warning,true);
+  if(event?.dayChanged){
+    updateTodayLabel();
+    const previous=uiDay;uiDay=event.dayChanged;
+    if(reportDate===previous)reportDate=uiDay;
+    if(codexDate===previous){codexDate=uiDay;codexDateSelections.delete(codexContext);}
+    if(recordDate===previous&&recordEndDate===previous){recordDate=uiDay;recordEndDate=uiDay;}
+  }
+  if(event?.codexUpdated===project()?.id)codexUpdated=true;
+  scheduleRefresh();
+});
 try{await refresh();}catch(error){$('workspace').innerHTML=empty('工作台暂时无法打开',error.message,actionButton('reload','重试','refresh'));document.addEventListener('click',event=>{if(event.target.closest('[data-action=reload]'))location.reload();});}
 
 

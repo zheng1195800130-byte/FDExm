@@ -1,6 +1,6 @@
 {
   "name": "fde-desk",
-  "version": "0.5.35",
+  "version": "0.5.46",
   "description": "个人 FDE 工作台：资料、需求、工作记录与项目进度",
   "private": true,
   "main": "desktop/main.cjs",
@@ -25,6 +25,7 @@
     "test:materials": "node scripts/material-refresh-smoke.cjs",
     "test:startup": "node scripts/startup-smoke.cjs",
     "test:memos": "node scripts/memo-smoke.cjs",
+    "test:meetings": "node scripts/meetings-smoke.cjs",
     "test:archive": "node scripts/project-archive-smoke.cjs",
     "test:manual": "node scripts/manual-sync-smoke.cjs",
     "test:threads": "node scripts/project-threads-smoke.cjs",
@@ -46,5 +47,8 @@
     "@electron/packager": "^18.3.6",
     "electron": "^44.6.0",
     "playwright": "^1.56.0"
+  },
+  "optionalDependencies": {
+    "sherpa-onnx-node": "2.0.1"
   }
 }

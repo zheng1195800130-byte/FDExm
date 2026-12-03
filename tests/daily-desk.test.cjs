@@ -43,6 +43,16 @@ test('仅业务视图过滤的旧自动日报不触发历史重写或新增版�
 
 test('上海日期按零点切换',()=>{assert.equal(localDate('2026-10-10T15:59:59Z'),'2026-10-10');assert.equal(localDate('2026-10-10T16:00:00Z'),'2026-10-11');});
 
+test('资料库的会议归档只供本地查看，不进入日报整理材料',async t=>{
+ const f=await fixture(t),p=f.projects[0];
+ f.store.state.projects[0].files.push({id:'meeting',kind:'补充资料',name:'转写.md',
+  path:path.join(f.store.projectFolder(p.id),'supplements/2026-10-10/会议纪要/0930-例会-6f47c29e-b771-4f2c-9a60-d39c2134cf22/转写.md'),textPreview:'私有会议转写内容'});
+ f.add(p.name,'one');
+ await f.service.run(p.id);
+ assert.equal(f.calls.length,1);
+ assert.doesNotMatch(JSON.stringify(f.calls),/私有会议转写内容|会议纪要/);
+});
+
 test('整理立即保存工作和日报到本地文件，重启可读，增量更新自动日报而不覆盖人工正文',async t=>{
  const f=await fixture(t),id=f.projects[0].id,date='2026-10-10';f.add('甲项目','first');const result=await f.service.run(id);
  const folder=f.store.projectFolder(id),reportFile=path.join(folder,'日报',date+'.md'),workFile=path.join(folder,'工作记录',date+'.md');

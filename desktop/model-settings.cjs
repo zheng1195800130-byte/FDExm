@@ -13,7 +13,7 @@ class ModelSettings {
     this.safeStorage = safeStorage;
   }
   config() {
-    return validateConfig({ enabled: true, provider: 'deepseek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', ...this.store.getState().settings.summarizer });
+    return validateConfig({ enabled: true, provider: 'deepseek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-flash', ...this.store.getSettings().summarizer });
   }
   _readSecret() {
     if (!this.safeStorage.isEncryptionAvailable()) throw new Error('系统密钥保护暂不可用，请重启软件后再试');
@@ -59,7 +59,8 @@ class ModelSettings {
     return this._entries(value).find(entry=>this._matches(entry,config))?.apiKey||'';
   }
   public() {
-    const config = { ...this.config(), keyRequired: requiresApiKey(this.config()) };
+    const current = this.config();
+    const config = { ...current, keyRequired: requiresApiKey(current) };
     try {
       const value=fs.existsSync(this.path)||fs.existsSync(this.backupPath)?this._readSecret():null;
       const keyConfigured=!!this._entries(value).find(entry=>this._matches(entry,config))?.apiKey;

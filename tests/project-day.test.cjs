@@ -91,6 +91,28 @@ test('归档旧会话与新会话按上海当日接续，其他目录、子智�
   await f.service.run(f.p.id,DATE);assert.equal(f.calls.length,1);assert.deepEqual(f.calls[0].sources.map(s=>s.threadId),['old-chat','new-chat']);assert.equal(f.current().dailyDesk.days[DATE].threadCount,2);assert.equal(f.service.raw(f.p.id,'2026-10-11').turns.length,0);
   assert.equal((await f.service.run(f.p.id,DATE)).skipped,true);assert.equal(f.calls.length,1);
 });
+test('同日并行会话的最后写入时间滞后时仍按轮次日期收录', async t => {
+  const f = fixture(t);
+  f.service.now = () => new Date();
+  const date = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+  const previous = new Date(Date.parse(`${date}T00:00:00+08:00`) - 86400000);
+  const previousDate = new Date(previous.getTime() + 8 * 3600000).toISOString().slice(0, 10);
+  f.write('old-chat', f.work('main', '主会话工作', 1, date));
+  const parallel = f.write('parallel', [
+    ...f.work('yesterday', '昨日工作', 1, previousDate),
+    ...f.work('resumed', '继续昨天的会话', 3, date),
+  ]);
+  f.write('new-chat', f.work('new', '新开的并行会话', 5, date));
+  fs.utimesSync(parallel, previous, previous);
+
+  await f.service.run(f.p.id, date);
+
+  assert.deepEqual(f.calls[0].sources.map(source => source.turnId), ['main', 'parallel:resumed', 'new-chat:new']);
+  assert.deepEqual(f.service.raw(f.p.id, date).threadIds, ['old-chat', 'parallel', 'new-chat']);
+  assert.equal(f.current().dailyDesk.days[date].threadCount, 3);
+  assert.equal((await f.service.run(f.p.id, date)).skipped, true);
+  assert.equal(f.calls.length, 1);
+});
 test('fork继承的同一轮只整理一次，不同会话同编号而不同内容仍分别保存',async t=>{
   const f=fixture(t),inherited=f.work('shared-turn','父会话成果',2);f.write('old-chat',inherited,{archived:true});f.write('fork-chat',[...inherited,...f.work('new-turn','后续成果',4)]);f.write('other-chat',f.work('shared-turn','独立会话的不同工作',6));
   const read=await f.reader.readProjectDay({threadId:'old-chat',cwd:f.cwd,date:DATE});assert.equal(read.turns.length,3);assert.equal(new Set(read.turns.map(t=>t.id)).size,3);

@@ -10,7 +10,8 @@ const { pathToFileURL } = require('node:url');
 const { Store } = require('../src/core/store.cjs');
 const workRecordExport = require('../src/core/work-record-export.cjs');
 const materialTags=require('../src/core/material-tags.cjs');
-const { displayProject, displaySettings, DEFAULT_IGNORE_RULES } = require('../src/core/file-display.cjs');
+const { displaySettings, DEFAULT_IGNORE_RULES } = require('../src/core/file-display.cjs');
+const { workbenchState } = require('../src/core/workbench-state.cjs');
 const codex = require('../src/core/codex.cjs');
 const summarizer = require('../src/core/summarizer.cjs');
 const { SummaryService } = require('../src/core/summary-service.cjs');
@@ -24,36 +25,53 @@ const { MemoStore } = require('../src/core/memos.cjs');
 const { createMemoActions } = require('./memo-actions.cjs');
 const { createProjectThreadActions } = require('./project-thread-actions.cjs');
 const { RequirementService } = require('../src/core/requirement-service.cjs');
-const { DailyDesk, localDate, carryover } = require('../src/core/daily-desk.cjs');
+const { DailyDesk, localDate } = require('../src/core/daily-desk.cjs');
 const requirementSummarizer = require('../src/core/requirement-summarizer.cjs');
 const {EasyClawAccess,startLocalBridge}=require('./easyclaw-access.cjs');
 const {readProfile,profileDirectory}=require('./easyclaw-profile.cjs');
+const { MeetingStore }=require('../src/core/meeting-store.cjs');
+const { createMeetingArchive }=require('../src/core/meeting-archive.cjs');
+const { MeetingSpeech }=require('./meeting-speech.cjs');
+const { createMeetingRecording }=require('./meeting-actions.cjs');
+const { createMeetingLibraryActions }=require('./meeting-library-actions.cjs');
+const { createWindowState, selectedProjectId } = require('./window-state.cjs');
+const { BALL_WINDOW_SIZE, ballShape, fitPosition, dragPosition } = require('./floating-position.cjs');
+const { resolveDataDirectory } = require('./data-location.cjs');
+const { ObsidianProjects } = require('../src/core/obsidian-projects.cjs');
 const EASYCLAW=process.argv.includes('--easyclaw-host')||(app.isPackaged&&fs.existsSync(path.join(process.resourcesPath,'fde-easyclaw.json')));
 const EASYCLAW_PROFILE=readProfile(EASYCLAW&&app.isPackaged?process.resourcesPath:null);
+const obsidian = !EASYCLAW && process.env.FDE_OBSIDIAN_DIR?.trim() ? new ObsidianProjects(process.env.FDE_OBSIDIAN_DIR.trim()) : null;
 const ROOT = path.resolve(__dirname, '..');
 const TRUSTED_PAGES = new Map(['index.html', 'float.html', 'ball.html', 'memo.html'].map(name => [name, pathToFileURL(path.join(ROOT, 'src/ui', name)).href]));
 const DATA = EASYCLAW_PROFILE.applicationId&&!(process.env.FDE_TEST==='1'&&process.env.FDE_DATA_DIR)
-  ?profileDirectory(EASYCLAW_PROFILE.applicationId):prepareDataDirectory({ root: ROOT, isPackaged: app.isPackaged, execPath: process.execPath });
-fs.mkdirSync(path.join(DATA, 'runtime'), { recursive: true });
-const RUNTIME=path.join(DATA,EASYCLAW?'runtime-easyclaw':'runtime');
+  ?profileDirectory(EASYCLAW_PROFILE.applicationId):obsidian?resolveDataDirectory():prepareDataDirectory({ root: ROOT, isPackaged: app.isPackaged, execPath: process.execPath });
+const RUNTIME=path.join(DATA,obsidian?'runtime-obsidian':EASYCLAW?'runtime-easyclaw':'runtime');
+fs.mkdirSync(RUNTIME, { recursive: true });
 app.setPath('userData', RUNTIME);
 app.setPath('sessionData', path.join(RUNTIME, 'browser'));
 app.setAppUserModelId('local.fde.desk');
 app.setName('FDE Desk');
-let store, main, ball, panel, tray, modelSettings, summaryRules, summaryService, requirementService, memoActions, quitting = false;
+let store, windowState, main, ball, panel, tray, modelSettings, summaryRules, summaryService, requirementService, memoActions, quitting = false;
 let queue = Promise.resolve();
 const materialScans = new Map();
-let ballSaveTimer;
+let ballDrag, recordingBall = false;
 let dailyDesk, dayTimer, lastLocalDay;
+let meetingRecording, meetingLibrary, meetingSpeech, meetingShutdown;
 let easyclawAccess,bridgeServer,leaseTimer,nativeUnlocked=false,bridgeRevision=0;
 const accessAllowed=()=>!EASYCLAW||easyclawAccess?.allowed();
 const exec = promisify(execFile);
 const memoWindows = new Map();
 const windows = () => [main, ball, panel, ...memoWindows.values()].filter(w => w && !w.isDestroyed());
-const broadcast = (extra = {}) => {bridgeRevision++;windows().forEach(w => w.webContents.send('fde:changed', extra));};
-const syncLocalState = () => { if (store?.refreshFromDisk()) broadcast({ localDataUpdated: true }); };
-const refreshWorkbench = () => { try { syncLocalState(); broadcast({ localDataUpdated: true }); } catch (error) { broadcast({ warning: error.message }); } };
+const broadcast = (extra = {}, except) => {bridgeRevision++;windows().forEach(w => { if (w.webContents !== except) w.webContents.send('fde:changed', extra); });};
+const syncLocalState = options => { if (store?.refreshFromDisk(options)) broadcast({ localDataUpdated: true }); };
+const refreshWorkbench = () => { if (main?.isVisible()) main.webContents.send('fde:changed', { localDataUpdated: true }); };
 const commit = fn => { const execute = () => { syncLocalState(); return fn(); }; const task = queue.then(execute, execute); queue = task.catch(() => {}); return task; };
+const saveSettings = patch => store.setSettings(patch, { returnState: false });
+const activeProject = () => selectedProjectId(store.listProjects(), windowState.get().activeProjectId, store.getSettings().activeProjectId);
+function selectProject(id) {
+  if (store.getProjectStatus(id).archivedAt) throw new Error('项目已归档，请先恢复项目');
+  windowState.save({ activeProjectId: id });
+}
 function scanMaterials(id) {
   if (project(id).archivedAt) return Promise.reject(new Error('项目已归档，请先恢复项目'));
   if (materialScans.has(id)) return materialScans.get(id);
@@ -66,7 +84,7 @@ function scanMaterials(id) {
   return scan;
 }
 const project = id => {
-  const found = store.getState().projects.find(p => p.id === id);
+  const found = store.getProject(id);
   if (!found) throw new Error('项目不存在，请重新选择');
   return found;
 };
@@ -77,13 +95,46 @@ const fileOf = (id, fileId) => {
   return file;
 };
 function managedPath(id) {
-  project(id);
-  return store.projectFolder ? store.projectFolder(id) : path.join(DATA, 'projects', id);
+  return store.projectFolder(id);
 }
 async function openPath(p) {
   const error = await shell.openPath(p);
   if (error) throw new Error(`无法打开：${error}`);
   return true;
+}
+async function previewContent(result) {
+  if (result.type === 'image' && result.imagePath) {
+    const stat = await fsp.stat(result.imagePath);
+    if (stat.size > 30 * 1024 * 1024) return { type: 'unsupported', message: '图片较大，请打开原文件查看' };
+    const image = nativeImage.createFromPath(result.imagePath);
+    if (image.isEmpty()) return { type: 'unsupported', message: '此图片格式请使用默认程序打开' };
+    return { ...result, dataUrl: image.resize({ width: Math.min(image.getSize().width, 1800) }).toDataURL(), message: result.note || result.error };
+  }
+  return { ...result, type: result.text ? 'text' : 'unsupported', message: result.error || result.note || '此格式可复制路径或打开原文件查看' };
+}
+async function dispatchObsidian(action, p) {
+  switch (action) {
+    case 'state': return obsidian.view(p, windowState.get().activeProjectId);
+    case 'project:select': {
+      const project = await obsidian.project(p.id);
+      windowState.save({ activeProjectId: project.id });
+      return { activeProjectId: project.id };
+    }
+    case 'project:scan': return obsidian.project(p.id);
+    case 'file:preview': return previewContent(await obsidian.preview(p.id, p.fileId));
+    case 'file:open': return openPath((await obsidian.file(p.id, p.fileId)).path);
+    case 'file:reveal': shell.showItemInFolder((await obsidian.file(p.id, p.fileId)).path); return true;
+    case 'file:copy-path': return clipboard.writeText((await obsidian.file(p.id, p.fileId)).path);
+    case 'file:copy': return copyFile((await obsidian.file(p.id, p.fileId)).path);
+    case 'material:folder-open': return openPath((await obsidian.file(p.id, p.targetId, true)).path);
+    case 'material:folder-copy-path': return clipboard.writeText((await obsidian.file(p.id, p.targetId, true)).path);
+    case 'path:open': return openPath((await obsidian.project(p.id)).managementDir);
+    case 'path:copy': return clipboard.writeText((await obsidian.project(p.id)).managementDir);
+    case 'data:open': return openPath(await obsidian.root());
+    case 'data:copy-path': return clipboard.writeText(await obsidian.root());
+    case 'link:open': await shell.openExternal(externalUrl(p.url)); return true;
+    default: throw new Error('请在 Obsidian 中维护项目文件');
+  }
 }
 function icon() { return nativeImage.createFromPath(path.join(ROOT, 'assets', 'icon.png')); }
 function options(extra = {}) {
@@ -93,16 +144,17 @@ function options(extra = {}) {
 function protect(win) {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', event => event.preventDefault());
+  win.webContents.session.setPermissionCheckHandler(() => false);
   win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
 }
 function saveBounds() {
   if (main && !main.isDestroyed() && !main.isMaximized() && !main.isMinimized()) {
-    try { syncLocalState(); store.setSettings({ mainBounds: main.getBounds() }); }
+    try { windowState.save({ mainBounds: main.getBounds() }); }
     catch (error) { broadcast({ warning: error.message }); }
   }
 }
 function createWindows() {
-  const settings = store.getState().settings;
+  const settings = { ...store?.getSettings(), ...windowState.get() };
   let bounds = settings.mainBounds || { width: 1360, height: 900 };
   if (bounds.x !== undefined) {
     const visible = screen.getAllDisplays().some(d => bounds.x < d.workArea.x + d.workArea.width && bounds.x + bounds.width > d.workArea.x && bounds.y < d.workArea.y + d.workArea.height && bounds.y + bounds.height > d.workArea.y);
@@ -114,22 +166,43 @@ function createWindows() {
   main.once('ready-to-show', () => { if (process.env.FDE_TEST !== '1'&&!EASYCLAW) main.show(); });
   main.on('close', event => { if (!quitting) { event.preventDefault(); compact(); } });
   main.on('focus', refreshWorkbench);
+  main.on('minimize', () => {
+    if (!quitting && meetingRecording?.active && !panel.isVisible() && !ball.isVisible()) showBall(true);
+  });
+  main.on('restore', hideFinishedRecordingBall);
   let boundsTimer;
   for (const event of ['resize', 'move']) main.on(event, () => { clearTimeout(boundsTimer); boundsTimer = setTimeout(saveBounds, 400); });
   const area = screen.getPrimaryDisplay().workArea;
   const pos = settings.ballPosition || { x: area.x + area.width - 110, y: area.y + area.height - 180 };
-  ball = new BrowserWindow(options({ ...pos, width: 76, height: 76, frame: false, transparent: true, backgroundColor: '#00000000', resizable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false, title: 'FDE 悬浮球' }));
+  ball = new BrowserWindow(options({ x: pos.x, y: pos.y, width: BALL_WINDOW_SIZE, height: BALL_WINDOW_SIZE, frame: false, transparent: true, backgroundColor: '#00000000', resizable: false, skipTaskbar: true, alwaysOnTop: true, hasShadow: false, title: 'FDE 悬浮球' }));
   clampBall(); protect(ball);
+  if (process.platform === 'win32' && typeof ball.setShape === 'function') {
+    let appliedShape = '';
+    const fitBallShape = () => {
+      const bounds = ball.getBounds(), content = ball.getContentBounds();
+      const dimensions = [content.x - bounds.x, content.y - bounds.y, content.width, content.height].join(':');
+      if (dimensions === appliedShape) return;
+      ball.setShape(ballShape(bounds, content));
+      appliedShape = dimensions;
+    };
+    ball.on('resize', fitBallShape);
+    ball.on('move', fitBallShape);
+    fitBallShape();
+  }
+  ball.webContents.setVisualZoomLevelLimits(1, 1);
+  ball.on('hide', () => endBallDrag({ canceled: true }));
   ball.loadFile(path.join(ROOT, 'src/ui/ball.html'));
-  ball.on('close', event => { if (!quitting) { event.preventDefault(); ball.hide(); showWorkbench(); } });
+  ball.on('close', event => { if (!quitting) { event.preventDefault(); showWorkbench(); hideBall(); } });
   ball.webContents.on('context-menu', () => Menu.buildFromTemplate([
     { label: '打开工作台', click: showWorkbench }, { label: '查找资料', click: showPanel },
     { type: 'separator' }, { label: '退出 FDE Desk', click: () => { quitting = true; app.quit(); } }
   ]).popup({ window: ball }));
-  panel = new BrowserWindow(options({ width: 430, height: 620, minWidth: 430, minHeight: 620, frame: false, resizable: true, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true, title: 'FDE · 快速资料' }));
+  panel = new BrowserWindow(options({ width: Math.min(520, area.width), height: Math.min(780, area.height), minWidth: Math.min(430, area.width), minHeight: Math.min(620, area.height), frame: false, resizable: true, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true, title: 'FDE · 快速资料' }));
   protect(panel);
   panel.loadFile(path.join(ROOT, 'src/ui/float.html'));
-  panel.on('close', event => { if (!quitting) { event.preventDefault(); panel.hide(); ball.showInactive(); } });
+  panel.on('close', event => { if (!quitting) { event.preventDefault(); collapsePanel(); } });
+  screen.on('display-removed', recoverFloatingPositions);
+  screen.on('display-metrics-changed', recoverFloatingPositions);
   tray = new Tray(icon());
   tray.setToolTip('FDE Desk · Ctrl+Shift+Space 查找资料');
   tray.setContextMenu(Menu.buildFromTemplate([
@@ -138,7 +211,7 @@ function createWindows() {
     { label: '退出', click: () => { quitting = true; app.quit(); } }
   ]));
   tray.on('double-click', showWorkbench);
-  const registered = globalShortcut.register('CommandOrControl+Shift+Space', () => panel.isVisible() ? (panel.hide(), ball.showInactive()) : showPanel());
+  const registered = globalShortcut.register('CommandOrControl+Shift+Space', () => panel.isVisible() ? collapsePanel() : showPanel());
   if (!registered) broadcast({ warning: '快捷键 Ctrl+Shift+Space 已被占用，可点击悬浮球查找资料' });
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: '工作台', submenu: [ { label: '查找资料', accelerator: 'CommandOrControl+Shift+F', click: showPanel }, { label: '收起为悬浮球', accelerator: 'CommandOrControl+Shift+B', click: compact }, { type: 'separator' }, { label: '退出', click: () => { quitting = true; app.quit(); } } ] },
@@ -146,26 +219,92 @@ function createWindows() {
     { label: '视图', submenu: [{ role: 'resetZoom', label: '实际大小' }, { role: 'zoomIn', label: '放大' }, { role: 'zoomOut', label: '缩小' }] }
   ]));
 }
-function clampBall() {
-  const b = ball.getBounds();
-  const a = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).workArea;
-  ball.setPosition(Math.max(a.x, Math.min(b.x, a.x + a.width - b.width)), Math.max(a.y, Math.min(b.y, a.y + a.height - b.height)));
+function setFloatingPosition(win, { x, y }) {
+  const [currentX, currentY] = win.getPosition();
+  if (x !== currentX || y !== currentY) win.setPosition(x, y);
 }
-function compact() { if(!accessAllowed())return;main.hide(); panel.hide(); clampBall(); ball.showInactive(); }
-function showWorkbench() { if(!accessAllowed())return;refreshWorkbench(); panel.hide(); ball.hide(); if (main.isMinimized()) main.restore(); main.show(); main.focus(); }
+function clampBall(bounds = ball.getBounds(), area = screen.getDisplayMatching(bounds).workArea) {
+  setFloatingPosition(ball, fitPosition(bounds, area));
+}
+function updateBallDrag() {
+  const pointer = screen.getCursorScreenPoint();
+  const { origin, start } = ballDrag;
+  ballDrag.moved ||= Math.hypot(pointer.x - start.x, pointer.y - start.y) > 5;
+  if (ballDrag.moved) setFloatingPosition(ball, dragPosition(origin, start, pointer));
+  return pointer;
+}
+function startBallDrag() {
+  if (ballDrag || !ball.isVisible()) return;
+  ballDrag = { start: screen.getCursorScreenPoint(), origin: ball.getBounds(), moved: false };
+  ballDrag.timer = setInterval(updateBallDrag, 16);
+}
+function endBallDrag({ canceled = false } = {}) {
+  if (!ballDrag) return;
+  const drag = ballDrag;
+  const pointer = canceled ? null : updateBallDrag();
+  clearInterval(drag.timer);
+  ballDrag = undefined;
+  if (drag.moved) {
+    clampBall(ball.getBounds(), pointer ? screen.getDisplayNearestPoint(pointer).workArea : undefined);
+    const [x, y] = ball.getPosition();
+    windowState.save({ ballPosition: { x, y } });
+  } else if (!canceled) showPanel();
+}
+function recoverFloatingPositions() {
+  for (const window of [ball, panel]) {
+    if (!window || window.isDestroyed() || !window.isVisible()) continue;
+    const bounds = window.getBounds();
+    const area = screen.getDisplayMatching(bounds).workArea;
+    const x = Math.max(area.x, Math.min(bounds.x, area.x + area.width - bounds.width));
+    const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height));
+    if (x !== bounds.x || y !== bounds.y) window.setPosition(x, y);
+  }
+}
+function showBall(forRecording = false, panelBounds) {
+  recordingBall = forRecording;
+  const visible = ball.isVisible();
+  if (panelBounds) {
+    const { width, height } = ball.getBounds();
+    const area = screen.getDisplayMatching(panelBounds).workArea;
+    clampBall({ x: panelBounds.x + panelBounds.width - width, y: panelBounds.y + panelBounds.height - height, width, height }, area);
+  } else {
+    clampBall();
+  }
+  if (!visible) ball.showInactive();
+}
+function collapsePanel() {
+  if (!accessAllowed()) return;
+  showBall(false, panel.isVisible() ? panel.getBounds() : undefined);
+  panel.hide();
+}
+function hideBall() { recordingBall = false; ball.hide(); }
+function hideFinishedRecordingBall() {
+  if (recordingBall && !meetingRecording?.active && main.isVisible() && !main.isMinimized()) hideBall();
+}
+function compact() { if(!accessAllowed())return;main.hide(); panel.hide(); showBall(); }
+function showWorkbench({ refresh = true } = {}) {
+  if (!accessAllowed()) return;
+  panel.hide();
+  if (main.isMinimized()) main.restore();
+  main.show(); main.focus();
+  if (refresh) refreshWorkbench();
+  if (meetingRecording?.active) showBall(true);
+  else hideBall();
+}
 function showPanel() {
   if(!accessAllowed())return;
   const b = ball.getBounds();
   const a = screen.getDisplayNearestPoint({ x: b.x, y: b.y }).workArea;
   const p = panel.getBounds();
   panel.setPosition(Math.max(a.x, Math.min(b.x + b.width - p.width, a.x + a.width - p.width)), Math.max(a.y, Math.min(b.y - p.height + b.height, a.y + a.height - p.height)));
-  ball.hide(); panel.show(); panel.focus(); broadcast();
+  hideBall(); panel.show(); panel.focus();
+  panel.webContents.send('fde:changed', { panelOpened: true });
 }
 function openMemo(id, view) {
   const selected = project(id);
   let win = memoWindows.get(id);
   if (win && !win.isDestroyed()) {
-    panel.hide(); ball.hide(); if (win.isMinimized()) win.restore(); win.show(); win.focus(); return true;
+    panel.hide(); hideBall(); if (win.isMinimized()) win.restore(); win.show(); win.focus(); return true;
   }
   const bounds = main.getBounds(), area = screen.getDisplayMatching(bounds).workArea;
   const width = Math.min(bounds.width, area.width), height = Math.min(bounds.height, area.height);
@@ -173,7 +312,7 @@ function openMemo(id, view) {
   win.memoInitialView = view === 'preview' ? 'preview' : 'edit';
   memoWindows.set(id, win); protect(win); win.setMenuBarVisibility(false);
   win.setPosition(area.x + Math.round((area.width - width) / 2), area.y + Math.round((area.height - height) / 2));
-  win.once('ready-to-show', () => { panel.hide(); ball.hide(); win.show(); win.focus(); });
+  win.once('ready-to-show', () => { panel.hide(); hideBall(); win.show(); win.focus(); });
   // Flush the per-project save queue before the renderer confirms close.
   win.on('close', event => { if (!quitting && !win.memoCloseConfirmed) { event.preventDefault(); win.webContents.send('fde:changed', { memoCloseRequested: true }); } });
   win.on('closed', () => { if (memoWindows.get(id) === win) memoWindows.delete(id); });
@@ -224,6 +363,12 @@ async function pasteSupplement(payload) {
 }
 async function dispatch(action, p, sender) {
   if (action.startsWith('memo:')) return memoActions(action, p, sender);
+  if (action.startsWith('meeting:')) {
+    if (!meetingRecording || ![main?.webContents, panel?.webContents].includes(sender)) throw new Error('请在独立桌面版的工作台或悬浮窗使用会议功能');
+    if (quitting) throw new Error('应用正在退出');
+    if (action.startsWith('meeting:record-') || action === 'meeting:note-add') return meetingRecording.dispatch(action, p);
+    return meetingLibrary(action, p, sender);
+  }
   if (action.startsWith('window:')) {
     switch (action.slice(7)) {
       case 'memo-open': return openMemo(p.id, p.view);
@@ -236,7 +381,7 @@ async function dispatch(action, p, sender) {
       case 'memo-close': {
         const entry = [...memoWindows].find(([, win]) => win.webContents === sender);
         if (!entry) throw new Error('备忘录窗口不存在');
-        if (store.getState().projects.some(item => item.id === entry[0] && !item.archivedAt)) store.setSettings({ activeProjectId: entry[0] });
+        if (store.listProjects().some(item => item.id === entry[0] && !item.archivedAt)) selectProject(entry[0]);
         showPanel(); panel.webContents.send('fde:changed', { memoTabRequested: true });
         entry[1].memoCloseConfirmed = true;
         setTimeout(() => { if (!entry[1].isDestroyed()) entry[1].close(); }, 50);
@@ -244,17 +389,29 @@ async function dispatch(action, p, sender) {
       }
       case 'compact': compact(); break;
       case 'workbench': showWorkbench(); break;
+      case 'meetings': {
+        if (!meetingRecording) throw new Error('请在独立桌面版查看会议历史');
+        if (p.id && !store.getProjectStatus(p.id).archivedAt && activeProject() !== p.id) {
+          selectProject(p.id);
+        }
+        showWorkbench({ refresh: false });
+        main.webContents.send('fde:changed', { meetingTabRequested:true, projectId:p.id, meetingId:p.meetingId, prepareMinutes:p.prepareMinutes===true });
+        break;
+      }
       case 'panel': showPanel(); break;
-      case 'ball': panel.hide(); ball.showInactive(); break;
+      case 'meeting-panel': {
+        if (!meetingRecording) throw new Error('请在独立桌面版录制会议');
+        showPanel();
+        panel.webContents.send('fde:changed', { meetingTabRequested:true });
+        break;
+      }
+      case 'ball': collapsePanel(); break;
       case 'quit': quitting = true; app.quit(); break;
       case 'pin': panel.setAlwaysOnTop(p.pinned !== false); break;
-      case 'move': {
-        const b = ball.getBounds();
-        // renderer sends pointer movement deltas, never arbitrary screen capture.
-        ball.setPosition(Math.round(b.x + Math.max(-200, Math.min(200, Number(p.dx ?? p.x) || 0))), Math.round(b.y + Math.max(-200, Math.min(200, Number(p.dy ?? p.y) || 0))));
-        clampBall();
-        clearTimeout(ballSaveTimer);
-        ballSaveTimer = setTimeout(() => store.setSettings({ ballPosition: { x: ball.getPosition()[0], y: ball.getPosition()[1] } }), 400);
+      case 'drag-start': case 'drag-end': {
+        if (sender !== ball?.webContents) throw new Error('仅悬浮球可以拖动自身窗口');
+        if (action === 'window:drag-start') startBallDrag();
+        else endBallDrag({ canceled: p.canceled === true });
         break;
       }
       default: throw new Error('不支持的窗口操作');
@@ -262,15 +419,22 @@ async function dispatch(action, p, sender) {
     return true;
   }
   switch (action) {
-    case 'state': { const state = store.getState(); return { ...state, projects: state.projects.filter(p=>!p.archivedAt).map(p => ({ ...displayProject({...p,managementDir:managedPath(p.id)},state.settings.materialDisplay), managementDir: managedPath(p.id), carryover: carryover(p,localDate(new Date())) })), archivedProjects: state.projects.filter(p=>p.archivedAt).map(({id,name,stage,archivedAt})=>({id,name,stage,archivedAt})), dataDir: DATA, modelSettings: modelSettings.public() }; }
+    case 'state': {
+      const selected = activeProject();
+      const state = store.getState(value => workbenchState({ ...value, settings: { ...value.settings, activeProjectId: selected } }, p, store.dataDir, localDate(new Date())));
+      const needsModel = !p.view || ['requirements', 'codex', 'meetings'].includes(p.view);
+      return { ...state, meetingsAvailable: !!meetingRecording, dataDir: DATA,
+        ...(p.view === 'float' ? { recordingStatus: meetingRecording?.state().status } : {}),
+        ...(needsModel ? { modelSettings: modelSettings.public() } : {}) };
+    }
     case 'material:tags-save': {const value=store.setMaterialTags(p.id,p.targetId,p.labels);broadcast();return value;}
     case 'material:folder-open': case 'material:folder-copy-path': {
       const target=materialTags.targets({...project(p.id),managementDir:managedPath(p.id)}).find(item=>item.id===p.targetId&&item.type==='folder');if(!target)throw new Error('资料目录不存在，请刷新');
       const stat=await fsp.lstat(target.path);if(!stat.isDirectory()||stat.isSymbolicLink()||materialTags.canonical(await fsp.realpath(target.path))!==materialTags.canonical(target.path))throw new Error('资料目录不存在或已变更');
       if(action==='material:folder-copy-path'){await clipboard.writeText(target.path);return true;}return openPath(target.path);
     }
-    case 'material:settings': return {...displaySettings(store.getState().settings.materialDisplay),defaults:DEFAULT_IGNORE_RULES};
-    case 'material:settings-save': {const value=displaySettings(p);store.setSettings({materialDisplay:value});broadcast();return value;}
+    case 'material:settings': return {...displaySettings(store.getSettings().materialDisplay),defaults:DEFAULT_IGNORE_RULES};
+    case 'material:settings-save': {const value=displaySettings(p);saveSettings({materialDisplay:value});broadcast();return value;}
     case 'material:ignore-import': {
       const result=await dialog.showOpenDialog(BrowserWindow.fromWebContents(sender),{title:'导入资料展示忽略规则',properties:['openFile'],filters:[{name:'忽略规则',extensions:['gitignore','txt','ignore']},{name:'所有文件',extensions:['*']}]});
       if(result.canceled||!result.filePaths.length)return null;
@@ -283,8 +447,8 @@ async function dispatch(action, p, sender) {
     case 'data:copy-path': await clipboard.writeText(DATA); return true;
     case 'link:open': await shell.openExternal(externalUrl(p.url)); return true;
     case 'summary:rules': return summaryRules.public();
-    case 'summary:preset': return { ...normalizePreset(store.getState().settings.summaryPreset), limits: PRESET_LIMITS, baseText: summaryRules.read()+'\n\n'+fs.readFileSync(path.join(ROOT,'src/core/daily-desk-rules.md'),'utf8') };
-    case 'summary:preset-save': {const preset=normalizePreset(p);store.setSettings({summaryPreset:preset});broadcast();return preset;}
+    case 'summary:preset': return { ...normalizePreset(store.getSettings().summaryPreset), limits: PRESET_LIMITS, baseText: summaryRules.read()+'\n\n'+fs.readFileSync(path.join(ROOT,'src/core/daily-desk-rules.md'),'utf8') };
+    case 'summary:preset-save': {const preset=normalizePreset(p);saveSettings({summaryPreset:preset});broadcast();return preset;}
     case 'summary:rules-save': {
       const value = summaryRules.save(p.text);
       summaryService.invalidate();
@@ -315,15 +479,26 @@ async function dispatch(action, p, sender) {
     case 'daily:all': return dailyDesk.runAll(p.date || localDate(new Date()));
     case 'daily:raw': return dailyDesk.raw(p.id,p.date || localDate(new Date()));
     case 'daily:report-all': return store.combinedReport(p.date || localDate(new Date()),p.drafts || []);
-    case 'project:create': { const made = store.createProject(p); store.setSettings({ activeProjectId: made.id }); return store.scanProject(made.id); }
+    case 'project:create': { const made = store.createProject(p); selectProject(made.id); return store.scanProject(made.id); }
     case 'project:update': {
       const updated = store.updateProject(p.id, p.patch);
       if (p.patch?.sourceDir || p.patch?.devDir || Object.hasOwn(p.patch || {}, 'artifactDir') || Object.hasOwn(p.patch || {}, 'indexArtifacts')) return store.scanProject(p.id);
       return updated;
     }
-    case 'project:select': project(p.id); return store.setSettings({ activeProjectId: p.id });
-    case 'project:archive': return store.setProjectArchived(p.id, true);
-    case 'project:restore': return store.setProjectArchived(p.id, false);
+    case 'project:select': {
+      selectProject(p.id);
+      return p.compact ? { ...store.getSettings(), activeProjectId: p.id }
+        : store.getState(state => ({ ...state, settings: { ...state.settings, activeProjectId: p.id } }));
+    }
+    case 'project:archive': {
+      if (meetingRecording?.state().projectId === p.id) throw new Error('请先完成该项目的录音');
+      return store.setProjectArchived(p.id, true);
+    }
+    case 'project:restore': {
+      const restored = store.setProjectArchived(p.id, false);
+      selectProject(p.id);
+      return restored;
+    }
     case 'project:scan': return scanMaterials(p.id);
     case 'dialog:directory': {
       const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(sender), { title: '选择项目目录', properties: ['openDirectory'] });
@@ -341,17 +516,7 @@ async function dispatch(action, p, sender) {
     }
     case 'file:paste': return pasteSupplement(p);
     case 'file:update': return store.updateFile(p.id, p.fileId, p.patch);
-    case 'file:preview': {
-      const result = await store.previewFile(p.id, p.fileId);
-      if (result.type === 'image' && result.imagePath) {
-        const s = await fsp.stat(result.imagePath);
-        if (s.size > 30 * 1024 * 1024) return { ...result, type: 'unsupported', message: '图片较大，请打开原文件查看' };
-        const image = nativeImage.createFromPath(result.imagePath);
-        if (image.isEmpty()) return { ...result, type: 'unsupported', message: '此图片格式请使用默认程序打开' };
-        return { ...result, type: 'image', dataUrl: image.resize({ width: Math.min(image.getSize().width, 1800) }).toDataURL(), message: result.note || result.error };
-      }
-      return { ...result, type: result.text ? 'text' : 'unsupported', message: result.error || result.note || '此格式可复制路径或打开原文件查看' };
-    }
+    case 'file:preview': return previewContent(await store.previewFile(p.id, p.fileId));
     case 'file:open': return openPath(fileOf(p.id, p.fileId).path);
     case 'file:reveal': shell.showItemInFolder(fileOf(p.id, p.fileId).path); return true;
     case 'file:copy-path': await clipboard.writeText(fileOf(p.id, p.fileId).path); return true;
@@ -424,13 +589,25 @@ function isTrustedRequest(event) {
 }
 async function executeRequest(input,sender){
   if(!accessAllowed())throw new Error('请先在 EasyClaw 中验证授权账号。');
-  const execute = () => { if(!accessAllowed())throw new Error('请先在 EasyClaw 中验证授权账号。');syncLocalState(); return dispatch(input.action, input.payload || {}, sender); };
-  const direct = ['state', 'project:scan', 'model:settings', 'model:test', 'model:list', 'summary:run', 'requirement:analyze', 'summary:rules', 'link:open'].includes(input.action) || input.action.startsWith('daily:') || input.action.startsWith('window:') || input.action.startsWith('clipboard:');
+  const execute = () => {
+    if (!accessAllowed()) throw new Error('请先在 EasyClaw 中验证授权账号。');
+    const projectWindow = ['window:memo-open', 'window:memo-context', 'window:memo-close', 'window:meetings'].includes(input.action);
+    if (obsidian && (!input.action.startsWith('window:') || projectWindow)) return dispatchObsidian(input.action, input.payload || {});
+    const needsStore = !input.action.startsWith('window:') || projectWindow;
+    if (needsStore && !['meeting:record-state', 'meeting:note-add', 'meeting:speech-status', 'meeting:install-speech'].includes(input.action)) {
+      const meetingAction = input.action.startsWith('meeting:') || input.action === 'window:meetings' || input.action === 'window:meeting-panel';
+      if (input.action !== 'project:select') syncLocalState({ reconcileHistory: !meetingAction });
+      else store.refreshFromDisk({ reconcileHistory: false });
+    }
+    return dispatch(input.action, input.payload || {}, sender);
+  };
+  const direct = (input.action === 'project:select' && !obsidian) || ['state', 'project:scan', 'model:settings', 'model:test', 'model:list', 'summary:run', 'requirement:analyze', 'summary:rules', 'link:open'].includes(input.action) || input.action.startsWith('daily:') || input.action.startsWith('window:') || input.action.startsWith('clipboard:') || input.action.startsWith('meeting:');
   const promise = direct ? execute() : queue.then(execute, execute);
   if (!direct) queue = promise.catch(() => {});
   const value = await promise;
   if(!accessAllowed())throw new Error('账号验证已失效，请重新验证。');
-  if (/^(project:|file:(add|paste|update)|requirement:|record:(save|remove)|report:save|cycle:|delivery:|codex:bind|model:save|summary:rules-save)/.test(input.action)) broadcast();
+  if (input.action === 'project:select') broadcast({ projectSelected: true }, input.payload?.compact ? sender : undefined);
+  else if (/^(project:|file:(add|paste|update)|requirement:|record:(save|remove)|report:save|cycle:|delivery:|codex:bind|model:save|summary:rules-save)/.test(input.action)) broadcast();
   if (/^memo:(save|paste|add-image|add-images|remove-image)$/.test(input.action)) broadcast({ memoUpdated: input.payload?.id });
   return value;
 }
@@ -448,10 +625,32 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => main && showWorkbench());
   app.whenReady().then(async () => {
+    windowState = createWindowState(RUNTIME);
+    if (obsidian) {
+      setupIPC();
+      createWindows();
+      require('electron').powerMonitor.on('resume', refreshWorkbench);
+      return;
+    }
     if(EASYCLAW)easyclawAccess=new EasyClawAccess({dataDir:DATA,onRevoke:()=>{nativeUnlocked=false;for(const win of windows()){win.hide();win.webContents.reload();}}});
     store = new Store(DATA);
     memoActions = createMemoActions({ memos: new MemoStore({ projectFolder: managedPath }), clipboard, ClipboardItem, nativeImage, dialog, shell, windowForSender: sender => BrowserWindow.fromWebContents(sender) });
     modelSettings = new ModelSettings({ dataDir: DATA, store, safeStorage: createModelSecretStorage({ dataDir: DATA, safeStorage }) });
+    if (!EASYCLAW) {
+      const projectFolder = id => store.projectFolder(id);
+      const meetings = new MeetingStore({projectFolder});
+      for (const item of store.listProjects()) {
+        try { meetings.recoverRecordings(item.id); } catch (error) { console.warn('会议档案恢复：'+error.message); }
+      }
+      meetingSpeech = new MeetingSpeech({modelDir:path.join(path.dirname(DATA),'会议语音模型')});
+      const archive = createMeetingArchive({meetings,projectFolder,
+        indexFiles:(id,files)=>commit(()=>store.indexMeetingFiles(id,files)),
+        notify:(id,{indexed}={})=>broadcast({meetingsUpdated:id,...(indexed?{meetingArchiveUpdated:id}:{})})});
+      const meetingProject = id => store.getProjectStatus(id);
+      meetingRecording = createMeetingRecording({BrowserWindow,ipcMain,meetings,project:meetingProject,canAccess:()=>!EASYCLAW,
+        notify:update=>{hideFinishedRecordingBall();broadcast(update);},onSaved:(id,meetingId)=>archive.sync(id,meetingId)});
+      meetingLibrary = createMeetingLibraryActions({meetings,speech:meetingSpeech,archive,project:meetingProject,settings:()=>store.getSettings(),getModel:()=>({config:modelSettings.config(),apiKey:modelSettings.key()}),notify:broadcast,dialog,nativeImage,openPath,windowForSender:sender=>BrowserWindow.fromWebContents(sender),dataDir:DATA,allowed:()=>!quitting});
+    }
     summaryRules = new SummaryRules({ dataDir: DATA });
     summaryService = new SummaryService({ store, reader: codex, summarizer, getModel: () => ({ config: modelSettings.config(), apiKey: modelSettings.key() }), getRules: () => summaryRules.read(), commit, notify: broadcast, delay: process.env.FDE_TEST === '1' ? 100 : 5000 });
     requirementService = new RequirementService({ store, reader: codex, summarizer: requirementSummarizer, getModel: () => ({ config: modelSettings.config(), apiKey: modelSettings.key() }), commit, notify: broadcast, delay: process.env.FDE_TEST === '1' ? 100 : 5000 });
@@ -463,7 +662,7 @@ else {
     // Manual synchronization only. Startup/midnight archive existing local
     // results without scanning materials or reading Codex conversation files.
     lastLocalDay = localDate(new Date());
-    const archiveLocal = day => commit(()=>{for(const proj of store.getState().projects.filter(proj=>!proj.archivedAt))dailyDesk.rollover(proj.id,day);});
+    const archiveLocal = day => commit(()=>{for(const proj of store.listProjects().filter(proj=>!proj.archivedAt))dailyDesk.rollover(proj.id,day);});
     archiveLocal(lastLocalDay).then(refreshWorkbench,error=>broadcast({warning:error.message}));
     const checkDay = () => { const day=localDate(new Date()); if(day!==lastLocalDay){lastLocalDay=day;archiveLocal(day).then(()=>broadcast({dayChanged:day}),error=>broadcast({warning:error.message}));} };
     dayTimer=setInterval(checkDay,1000);dayTimer.unref();
@@ -478,18 +677,31 @@ else {
     }
   }).catch(error => { dialog.showErrorBox('FDE Desk 启动失败', error.message); quitting = true; app.quit(); });
   app.on('activate', () => main && showWorkbench());
-  app.on('before-quit', () => {
+  app.on('before-quit', event => {
+    if (meetingRecording?.active) {
+      event.preventDefault();
+      quitting = true;
+      meetingShutdown ??= meetingRecording.shutdown().catch(error=>console.error(error.message)).finally(()=>app.quit());
+      return;
+    }
     quitting = true;
+    meetingSpeech?.stop();
     summaryService?.stop();
     requirementService?.stop();
     dailyDesk?.stop(); clearInterval(dayTimer);
     clearInterval(leaseTimer);bridgeServer?.close();
-    if (store) {
+    if (windowState) {
       saveBounds();
-      try { syncLocalState(); if (ball && !ball.isDestroyed()) store.setSettings({ ballPosition: { x: ball.getPosition()[0], y: ball.getPosition()[1] } }); }
+      try {
+        if (ball && !ball.isDestroyed()) {
+          endBallDrag({ canceled: true });
+          const [x, y] = ball.getPosition();
+          windowState.save({ ballPosition: { x, y } });
+        }
+      }
       catch (error) { console.error(error.message); }
     }
-    clearTimeout(ballSaveTimer); globalShortcut.unregisterAll();
+    globalShortcut.unregisterAll();
   });
   app.on('window-all-closed', () => app.quit());
 }

@@ -17,6 +17,16 @@ const DEV_NOISE_FILES = new Set(['package.json', 'package-lock.json', 'npm-shrin
 const MAX_TEXT_BYTES = 20 * 1024 * 1024;
 const MAX_PREVIEW_CHARS = 80_000;
 const MAX_ZIP_EXPANDED = 50 * 1024 * 1024;
+const MEETING_ARCHIVE_GROUP = '会议纪要';
+const MEETING_ARCHIVE_FILES = Object.freeze({ audio: '录音.wav', transcript: '转写.md', minutes: '会议纪要.md', notes: '会议备注.txt' });
+const meetingArchiveNames = new Set(Object.values(MEETING_ARCHIVE_FILES));
+
+function isMeetingArchiveFile(filePath) {
+  if (typeof filePath !== 'string' || !filePath) return false;
+  const [root, date, group, meeting, file] = filePath.split(/[\\/]/).slice(-5);
+  return root === 'supplements' && /^\d{4}-\d{2}-\d{2}$/.test(date) && group === MEETING_ARCHIVE_GROUP &&
+    /^\d{4}-.+-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(meeting) && meetingArchiveNames.has(file);
+}
 
 function canonical(value) { return path.resolve(value).replace(/[\\/]+$/, '').toLowerCase(); }
 function isWithin(candidate, parent) {
@@ -184,16 +194,19 @@ async function extractText(filePath, stat) {
   }
 }
 
-async function inspectFile(filePath, kind, old = null, { force = false } = {}) {
+async function inspectFile(filePath, kind, old = null, { force = false, preview = false } = {}) {
   const stat = await fsp.lstat(filePath);
   if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('只支持普通文件，不能导入符号链接或目录');
-  const isWord=path.extname(filePath).toLowerCase()==='.docx';
+  const ext = path.extname(filePath).toLowerCase();
+  const isWord=ext==='.docx';
   const unchanged = !force && old && old.size === stat.size && old.mtime === stat.mtime.toISOString() && (!isWord||old.extractionVersion===2);
-  const extraction = unchanged ? { text: old.textPreview || '', type: old.type, note: old.previewNote, error: old.parseError } : await extractText(filePath, stat);
+  const archive = !preview && kind === '补充资料' && isMeetingArchiveFile(filePath);
+  const extraction = archive ? { type: ext === '.wav' ? 'attachment' : 'document' }
+    : unchanged ? { text: old.textPreview || '', type: old.type, note: old.previewNote, error: old.parseError } : await extractText(filePath, stat);
   const userDescription = old && (old.descriptionSource === 'user' || (!old.descriptionSource && old.description));
   return {
     id: old?.id || stableId(filePath), path: path.resolve(filePath), name: path.basename(filePath), kind,
-    description: userDescription ? old.description : defaultDescription(filePath, extraction), descriptionSource: userDescription ? 'user' : 'automatic', textPreview: extraction.text || '', ext: path.extname(filePath).toLowerCase(),
+    description: userDescription ? old.description : defaultDescription(filePath, extraction), descriptionSource: userDescription ? 'user' : 'automatic', textPreview: extraction.text || '', ext,
     size: stat.size, mtime: stat.mtime.toISOString(), missing: false, type: extraction.type,
     previewNote: extraction.note || '', parseError: extraction.error || '',
     ...(isWord?{extractionVersion:2}:{}),
@@ -229,8 +242,9 @@ async function scanDirectory(root, kind, options = {}) {
       try {
         const stat = await fsp.lstat(full);
         if (stat.isSymbolicLink() || !stat.isFile()) continue;
-        if (results.length >= maxFiles || bytes + stat.size > maxBytes) { limited = true; warnings.push('达到扫描文件数量或总大小限制，部分文件未索引。'); return; }
-        bytes += stat.size;
+        const indexedBytes = kind === '补充资料' && isMeetingArchiveFile(full) ? 0 : stat.size;
+        if (results.length >= maxFiles || bytes + indexedBytes > maxBytes) { limited = true; warnings.push('达到扫描文件数量或总大小限制，部分文件未索引。'); return; }
+        bytes += indexedBytes;
         results.push(await inspectFile(full, kind, existing.get(canonical(full)), { force: options.force }));
       } catch (error) { warnings.push(`读取失败：${full}（${error.message}）`); }
     }
@@ -239,4 +253,4 @@ async function scanDirectory(root, kind, options = {}) {
   return { files: results, folders, warnings, complete: !limited && warnings.length === 0 };
 }
 
-module.exports = { scanDirectory, extractText, inspectFile, canonical, isWithin, isExcludedPath, shouldIndexFile, isOfficeTemporaryFile, IMAGE_EXTS, SOURCE_EXTS, DEV_EXTS };
+module.exports = { scanDirectory, extractText, inspectFile, canonical, isWithin, isExcludedPath, shouldIndexFile, isOfficeTemporaryFile, isMeetingArchiveFile, MEETING_ARCHIVE_GROUP, MEETING_ARCHIVE_FILES, IMAGE_EXTS, SOURCE_EXTS, DEV_EXTS };
