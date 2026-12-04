@@ -38,6 +38,7 @@ const { createWindowState, selectedProjectId } = require('./window-state.cjs');
 const { BALL_WINDOW_SIZE, ballShape, fitPosition, dragPosition } = require('./floating-position.cjs');
 const { resolveDataDirectory } = require('./data-location.cjs');
 const { ObsidianProjects } = require('../src/core/obsidian-projects.cjs');
+const { readReleaseLog } = require('../src/core/release-log.cjs');
 const EASYCLAW=process.argv.includes('--easyclaw-host')||(app.isPackaged&&fs.existsSync(path.join(process.resourcesPath,'fde-easyclaw.json')));
 const EASYCLAW_PROFILE=readProfile(EASYCLAW&&app.isPackaged?process.resourcesPath:null);
 const obsidian = !EASYCLAW && process.env.FDE_OBSIDIAN_DIR?.trim() ? new ObsidianProjects(process.env.FDE_OBSIDIAN_DIR.trim()) : null;
@@ -423,8 +424,12 @@ async function dispatch(action, p, sender) {
       const selected = activeProject();
       const state = store.getState(value => workbenchState({ ...value, settings: { ...value.settings, activeProjectId: selected } }, p, store.dataDir, localDate(new Date())));
       const needsModel = !p.view || ['requirements', 'codex', 'meetings'].includes(p.view);
+      const releaseLog = !EASYCLAW && p.view === 'codex'
+        ? await readReleaseLog(state.projects.find(item => item.id === selected)?.devDir)
+        : undefined;
       return { ...state, meetingsAvailable: !!meetingRecording, dataDir: DATA,
         ...(p.view === 'float' ? { recordingStatus: meetingRecording?.state().status } : {}),
+        ...(releaseLog ? { releaseLog } : {}),
         ...(needsModel ? { modelSettings: modelSettings.public() } : {}) };
     }
     case 'material:tags-save': {const value=store.setMaterialTags(p.id,p.targetId,p.labels);broadcast();return value;}

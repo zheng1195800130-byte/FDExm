@@ -2,6 +2,7 @@ import {esc, today, dateKey, dayLabel, currentProject, icon, badge, sizeLabel, f
 import {renderMarkdown} from './markdown.js';
 import {materialBrowser,materialTagsMarkup,folderMarkup,materialKey} from './material-browser.js';
 import {createMeetingHistory} from './meetings.js';
+import {releaseLogMarkup,bindReleaseLog} from './release-log.js';
 
 const navigation = [ ['overview','项目概览','overview'], ['files','资料库','files'], ['requirements','需求清单','requirements'], ['records','工作记录','records'], ['reports','日报','reports'], ['codex','Codex 收录','codex'], ['meetings','会议纪要','microphone'] ];
 let state={projects:[],settings:{}}, route='overview', fileQuery='', fileKind='', fileDate='', fileGroup='', recordDate=today(), reportDate=today(), codexDate=today(), codexResult=null;
@@ -355,12 +356,14 @@ function renderCodex(p){
   const statusText=dailyStatusText(p,codexDate);
   $('workspace').innerHTML=heading('DAILY CAPTURE','Codex 收录','',actionButton('paste-record','粘贴有效内容','copy')+actionButton('summary-rules','整理规则','records'))+
   `<section class="panel codex-binding"><div><div class="binding-title">${icon('codex',21)}${bound?'已关联 · 手动整理':'关联你正在使用的会话'}</div><div class="binding-path">${bound?'整理同一开发目录的当日对话，包含已归档会话。':''}开发目录：${esc(p.devDir)}</div></div>${actionButton('bind-codex',bound?'更换会话':'选择会话','link','','small')}</section>
+  ${state.releaseLog?releaseLogMarkup(state.releaseLog,p.id):''}
   <section class="codex-daily"><div class="daily-toolbar"><div class="daily-date-controls"><label for="codex-date">工作日期<input type="date" id="codex-date" value="${esc(codexDate)}" aria-label="Codex 工作日期"></label>${dates.length>1?`<select id="codex-history" aria-label="选择历史工作日期"><option value="">历史日期</option>${dates.map(date=>`<option value="${esc(date)}" ${date===codexDate?'selected':''}>${esc(date)}</option>`).join('')}</select>`:''}</div><div class="daily-toolbar-actions"><span class="daily-count">${codexDate===today()?'今日':'当日'} <strong>${items.length}</strong> 项</span></div></div>
   
   <div class="daily-status"><span class="summary-state ${running?'running':status.state==='error'?'error':''}">${icon(running?'refresh':'clock',14)}${esc(statusText)}</span><span class="summary-method">${summary?summary.method==='model'?'模型整理':'本地整理':modelReady?'点击后模型整理':'本地收录'}${summary?.updatedAt?` · ${esc(new Date(summary.updatedAt).toLocaleTimeString('zh-CN',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit'}))} 更新`:''}</span></div>
   ${!modelReady?'<p class="local-summary-note">请在模型设置中配置服务，整理按钮仅在点击时调用模型。</p>':''}
   <div id="daily-summaries" class="summary-cards">${items.length?items.map(({item,index})=>summaryItemMarkup(p,item,index)).join(''):empty(!bound?'先关联项目会话':'当日暂无整理结果',!bound?'确认会话入口后，在项目概览点击整理当前项目。':'在项目概览点击整理当前项目后，这里展示已保存的当日成果。',bound?'':actionButton('bind-codex','选择会话','link','','primary'),'records')}</div></section>
   ${bound?`<details id="codex-original" class="panel original-conversation" ${originalOpen?'open':''}><summary><span>${icon('codex',18)}查看已收录对话</span><small>需要追溯时再展开</small></summary><div id="codex-turns" class="original-content">${originalLoading?'<div class="loading-state">正在打开已收录对话…</div>':codexResult?codexTurnsMarkup(codexResult):'<div class="empty-inline">仅展示上次点击整理时保存的对话。</div>'}</div></details>`:''}`;
+  bindReleaseLog($('workspace'),p.id);
   $('codex-original')?.addEventListener('toggle',event=>{const details=event.currentTarget;if(!details.isConnected)return;originalOpen=details.open;if(originalOpen&&!codexResult&&!originalLoading)void loadOriginalConversation();});
 }
 function summaryItemMarkup(p,item,index){
@@ -637,6 +640,15 @@ async function handleAction(action,target){
     case 'open-report':reportDate=target.dataset.date;await refresh();break;
     case 'bind-codex':await bindCodex();break;
     case 'show-codex-date':selectCodexDate(target.dataset.date);await refresh();break;
+    case 'refresh-release-log':await refresh();break;
+    case 'copy-release-log': {
+      const release = state.releaseLog?.releases?.find(item => item.version === target.dataset.version);
+      if (!release?.changes.length) throw new Error('该版本暂无可复制的更新内容。');
+      const text = release.changes.map(change => `- **${change.category}：** ${change.text}`).join('\n');
+      await request('clipboard:text', { text });
+      notify(`v${release.version} 更新内容已复制`);
+      break;
+    }
     case 'daily-current':await organizeDaily(false,today());break;
     case 'recover-record-date':{const date=recordSingleDate();if(validDate(date)&&date<today())await organizeDaily(false,date,true);break;}
     case 'daily-all':await organizeDaily(true,today());break;

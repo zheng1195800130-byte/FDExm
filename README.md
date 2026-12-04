@@ -24,6 +24,14 @@ npm start
 
 该模式从文件夹读取项目列表，打开概览或资料库时读取当前项目。资料库按文件名、目录搜索，点击文件时才读取正文。项目文件在 Obsidian 编辑，FDE 展示文件并提供打开与复制。窗口状态保存在本机 `runtime-obsidian` 中。该模式不会打开 FDE 的旧项目档案，也不会自动迁移旧数据。要恢复普通工作台，退出 FDE，执行 `Remove-Item Env:FDE_OBSIDIAN_DIR` 后再启动。
 
+## 产品更新日志
+
+「Codex 收录」显示当前项目在 Obsidian 中保存的版本号、交付日期和改动。日志按项目关联的开发目录匹配，点「刷新」可重新读取原文。版本日期旁的「复制」将该版本的分类和改动正文复制为 Markdown 列表。
+
+将本机的 `~/.codex/fde-release-log.json` 配置为 `{"directory":"Obsidian 中的更新日志绝对路径"}`，或通过 `FDE_CHANGELOG_DIR` 指定现有目录。使用自定义 `CODEX_HOME` 时，从对应目录读取配置。
+
+EasyClaw 目标验证成功后，运行 `node scripts/release-log.cjs <交付记录 JSON 路径>`。JSON 填写 `name`（项目名）、`devDir`（FDE 关联的开发目录绝对路径）、`version`（目标侧实际应用版本）、`date`（上海交付日期）、`changes`（每项包含 `category` 和 `text`），以及 `deliveries`（每项包含 `target` 和 `receipt`）。分类使用「新功能」「优化提升」「问题修复」。同项目、同版本合并到一份 Markdown。Obsidian 更新日志独立于每日收录。
+
 ## 本地数据与源码分离
 
 项目选择框下的“管理项目”可归档已完成或暂不关注的项目。归档后工作台与悬浮框的列表同步移除该项目，不参与全部项目整理与日报汇总。历史资料、需求、备忘录、日报及会话关联保留；在“已归档”中点击“恢复关注”即可继续使用。
